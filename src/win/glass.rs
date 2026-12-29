@@ -2,14 +2,15 @@
 //! The blur is moved and clipped by Windows' compositor; the drawing is redrawn only when asked.
 use std::{collections::HashMap, mem::ManuallyDrop};
 use windows::{
+    Graphics::Effects::*,
     System::DispatcherQueueController,
-    UI::Composition::{CompositionBackdropBrush, CompositionRoundedRectangleGeometry, Compositor, ContainerVisual, Desktop::DesktopWindowTarget, SpriteVisual},
+    UI::Composition::{CompositionBackdropBrush, CompositionEffectSourceParameter, CompositionRoundedRectangleGeometry, CompositionStretch, CompositionSurfaceBrush, Compositor, ContainerVisual, Desktop::DesktopWindowTarget, SpriteVisual},
     Win32::{
         Foundation::*,
         Graphics::{
             Direct2D::{Common::*, *}, Direct3D::*, Direct3D11::*, DirectWrite::*, Dwm::*, Dxgi::{Common::*, *},
         },
-        System::{LibraryLoader::GetModuleHandleW, WinRT::{Composition::*, *}},
+        System::{LibraryLoader::GetModuleHandleW, WinRT::{Composition::*, Graphics::Direct2D::*, *}},
         UI::WindowsAndMessaging::*,
     },
     core::*,
@@ -50,6 +51,8 @@ pub struct Gfx {
     formats: std::cell::RefCell<HashMap<(u32, bool, bool), IDWriteTextFormat>>,
     /// Text already laid out; most of it is the same from one frame to the next.
     layouts: std::cell::RefCell<HashMap<TextKey, IDWriteTextLayout>>,
+    /// Wrapped text, by its size, width and height.
+    paras: std::cell::RefCell<HashMap<(String, u32, u32, u32), IDWriteTextLayout>>,
     widths: std::cell::RefCell<HashMap<(String, u32, bool), f32>>,
     /// Colour runs for the glass; making one is the slowest part of drawing it.
     stops: std::cell::RefCell<HashMap<Vec<(u32, u32)>, ID2D1GradientStopCollection>>,
@@ -78,7 +81,20 @@ impl Gfx {
             let util = d2d.CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE)?;
             let solid = util.CreateSolidColorBrush(&D2D1_COLOR_F::default(), None)?;
             let round = factory.CreateStrokeStyle(&D2D1_STROKE_STYLE_PROPERTIES1 { startCap: D2D1_CAP_STYLE_ROUND, endCap: D2D1_CAP_STYLE_ROUND, ..Default::default() }, None)?;
-            Ok(Self { layouts: Default::default(), widths: Default::default(), stops: Default::default(), solid, round, comp, blur, d3d, d2d, util, factory, dwrite: DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?, formats: Default::default() })
+            Ok(Self { layouts: Default::default(), paras: Default::default(), widths: Default::default(), stops: Default::default(), solid, round, comp, blur, d3d, d2d, util, factory, dwrite: DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?, formats: Default::default() })
+        }
+    }
+    /// A small picture for the compositor, worked out point by point: blue, green, red, opacity, 0 to 1 and already multiplied.
+    fn picture(&self, w: u32, h: u32, f: impl Fn(f32, f32) -> [f32; 4]) -> Result<CompositionSurfaceBrush> {
+        let px: Vec<u8> = (0..w * h).flat_map(|i| f(((i % w) as f32 + 0.5) / w as f32, ((i / w) as f32 + 0.5) / h as f32)).map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8).collect();
+        let chain = Glass::chain(self, w as i32, h as i32)?;
+        unsafe {
+            let t: ID3D11Texture2D = chain.GetBuffer(0)?;
+            self.d3d.GetImmediateContext()?.UpdateSubresource(&t, 0, None, px.as_ptr().cast(), w * 4, 0);
+            chain.Present(0, DXGI_PRESENT(0)).ok()?;
+            let b = self.comp.CreateSurfaceBrushWithSurface(&self.comp.cast::<ICompositorInterop>()?.CreateCompositionSurfaceForSwapChain(&chain)?)?;
+            b.SetStretch(CompositionStretch::Fill)?;
+            Ok(b)
         }
     }
     /// False once the graphics card has been reset; everything must then be made again.
@@ -104,6 +120,25 @@ impl Gfx {
                 pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED }, dpiX: 96.0, dpiY: 96.0, ..Default::default()
             })
         }
+    }
+    fn paragraph(&self, text: &str, size: f32, w: f32, h: f32) -> Option<IDWriteTextLayout> {
+        let key = (text.to_string(), size.to_bits(), w.to_bits(), h.to_bits());
+        if let Some(l) = self.paras.borrow().get(&key) { return Some(l.clone()) }
+        let t: Vec<u16> = text.encode_utf16().collect();
+        unsafe {
+            let l = self.dwrite.CreateTextLayout(&t, &self.format(size, false, false), w, h).ok()?;
+            l.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP).ok()?;
+            l.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR).ok()?;
+            let mut all = self.paras.borrow_mut();
+            if all.len() > 200 { all.clear() }
+            all.insert(key, l.clone());
+            Some(l)
+        }
+    }
+    /// How tall text is when wrapped at this width.
+    pub fn tall(&self, text: &str, size: f32, w: f32) -> f32 {
+        let mut m = DWRITE_TEXT_METRICS::default();
+        self.paragraph(text, size, w, 4000.0).map_or(size * 1.4, |l| if unsafe { l.GetMetrics(&mut m) }.is_ok() { m.height.ceil() } else { size * 1.4 })
     }
     pub fn measure(&self, text: &str, size: f32, bold: bool) -> f32 {
         let k = (text.to_string(), size.to_bits(), bold);
@@ -233,6 +268,25 @@ impl Glass {
         }
         Ok(())
     }
+    /// Draws onto a picture as large as the window, to be shown at changing sizes afterwards.
+    /// Text drawn at a new size every frame is slow, Chinese and emoji most of all.
+    pub fn hold(&self, g: &Gfx, f: impl FnOnce(&Pen)) -> Result<ID2D1Bitmap1> {
+        unsafe {
+            let window = self.ctx.GetTarget()?;
+            let b = self.ctx.CreateBitmap(D2D_SIZE_U { width: px(self.w, self.scale) as u32, height: px(self.h, self.scale) as u32 }, None, 0, &D2D1_BITMAP_PROPERTIES1 {
+                pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED }, dpiX: 96.0, dpiY: 96.0, bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET, colorContext: ManuallyDrop::new(None),
+            })?;
+            self.ctx.SetTarget(&b);
+            self.ctx.BeginDraw();
+            self.ctx.Clear(None);
+            let base = Matrix3x2::scale(self.scale, self.scale);
+            self.ctx.SetTransform(&base);
+            f(&Pen { g, c: &self.ctx, base });
+            let r = self.ctx.EndDraw(None, None);
+            self.ctx.SetTarget(&window);
+            r.map(|_| b)
+        }
+    }
     /// Redraws the window's contents.
     pub fn draw(&self, g: &Gfx, f: impl FnOnce(&Pen)) -> Result<()> {
         unsafe {
@@ -248,6 +302,59 @@ impl Glass {
     pub fn show(&self, on: bool) { unsafe { let _ = ShowWindow(self.hwnd, if on { SW_SHOWNOACTIVATE } else { SW_HIDE }); } }
 }
 impl Drop for Glass { fn drop(&mut self) { unsafe { let _ = DestroyWindow(self.hwnd); } } }
+
+/// Direct2D's "alpha mask": the blur, only as thick as the mask is opaque there.
+#[implement(IGraphicsEffect, IGraphicsEffectSource, IGraphicsEffectD2D1Interop)]
+struct Cut;
+impl IGraphicsEffectSource_Impl for Cut_Impl {}
+impl IGraphicsEffect_Impl for Cut_Impl {
+    fn Name(&self) -> Result<HSTRING> { Ok(HSTRING::new()) }
+    fn SetName(&self, _: &HSTRING) -> Result<()> { Ok(()) }
+}
+impl IGraphicsEffectD2D1Interop_Impl for Cut_Impl {
+    fn GetEffectId(&self) -> Result<GUID> { Ok(CLSID_D2D1AlphaMask) }
+    fn GetNamedPropertyMapping(&self, _: &PCWSTR, _: *mut u32, _: *mut GRAPHICS_EFFECT_PROPERTY_MAPPING) -> Result<()> { Err(E_INVALIDARG.into()) }
+    fn GetPropertyCount(&self) -> Result<u32> { Ok(0) }
+    fn GetProperty(&self, _: u32) -> Result<windows::Foundation::IPropertyValue> { Err(E_BOUNDS.into()) }
+    fn GetSource(&self, i: u32) -> Result<IGraphicsEffectSource> { CompositionEffectSourceParameter::Create(if i == 0 { h!("blur") } else { h!("mask") })?.cast() }
+    fn GetSourceCount(&self) -> Result<u32> { Ok(2) }
+}
+
+/// Blur over most of a screen, solid in the middle and thinning out to nothing at the edges,
+/// with slow smoke in it. Windows' compositor moves it, so it costs us nothing while it is up.
+pub struct Mist { pub hwnd: HWND, _target: DesktopWindowTarget, root: ContainerVisual }
+impl Mist {
+    pub fn new(g: &Gfx, class: PCWSTR, at: (i32, i32), size: (i32, i32), dark: bool, motion: bool) -> Result<Self> {
+        let (w, h) = (size.0 as f32, size.1 as f32);
+        unsafe {
+            let hwnd = CreateWindowExW(WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE, class, w!("Mist"), WS_POPUP, at.0, at.1, size.0, size.1, None, None, Some(GetModuleHandleW(None)?.into()), None)?;
+            let on = BOOL(1);
+            DwmSetWindowAttribute(hwnd, DWMWA_USE_HOSTBACKDROPBRUSH, (&raw const on).cast(), 4)?;
+            let _ = DwmSetWindowAttribute(hwnd, DWMWA_EXCLUDED_FROM_PEEK, (&raw const on).cast(), 4);
+            let target = g.comp.cast::<ICompositorDesktopInterop>()?.CreateDesktopWindowTarget(hwnd, false)?;
+            let root = g.comp.CreateContainerVisual()?;
+            root.SetOpacity(0.0)?;
+            target.SetRoot(&root)?;
+            // the picture that says how thick the mist is at each place
+            let (mw, mh) = (192u32, 108u32);
+            let mask = g.picture(mw, mh, |x, y| {
+                let soft = |k: f32| { let k = ((k.min(1.0 - k) - 0.015) / 0.15).clamp(0.0, 1.0); k * k * (3.0 - 2.0 * k) };
+                let a = soft(x) * soft(y);
+                [a, a, a, a]
+            })?;
+            let blur = g.comp.CreateSpriteVisual()?;
+            blur.SetSize(Vector2 { x: w, y: h })?;
+            let cut = g.comp.CreateEffectFactory(&IGraphicsEffect::from(Cut))?.CreateBrush()?;
+            cut.SetSourceParameter(h!("blur"), &g.blur)?;
+            cut.SetSourceParameter(h!("mask"), &mask)?;
+            blur.SetBrush(&cut)?;
+            root.Children()?.InsertAtBottom(&blur)?;
+            Ok(Self { hwnd, _target: target, root })
+        }
+    }
+    pub fn show(&self) -> Result<()> { unsafe { let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE); } self.root.SetOpacity(1.0) }
+}
+impl Drop for Mist { fn drop(&mut self) { unsafe { let _ = DestroyWindow(self.hwnd); } } }
 
 const EVERYWHERE: D2D_RECT_F = D2D_RECT_F { left: -1e6, top: -1e6, right: 1e6, bottom: 1e6 };
 
@@ -346,6 +453,8 @@ impl Pen<'_> {
         }
     }
     pub fn text(&self, s: &str, r: Rect, size: f32, bold: bool, c: Color, a: Align) { self.put(s, r, size, bold, false, c, a) }
+    /// Text over several lines, cut with dots at the bottom; starts at the top.
+    pub fn wrapped(&self, s: &str, r: Rect, size: f32, c: Color) { if let Some(l) = self.g.paragraph(s, size, r.w, r.h) { unsafe { let rt: &ID2D1RenderTarget = self.c; rt.DrawTextLayout(Vector2 { x: r.x, y: r.y }, &l, self.brush(c), D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT) } } }
     pub fn icon(&self, s: &str, r: Rect, size: f32, c: Color) { self.put(s, r, size, false, true, c, Align::Center) }
     fn put(&self, s: &str, r: Rect, size: f32, bold: bool, icons: bool, c: Color, a: Align) {
         let k: TextKey = (s.to_string(), size.to_bits(), r.w.max(0.0).to_bits(), r.h.max(0.0).to_bits(), bold, icons, a);
@@ -364,23 +473,57 @@ impl Pen<'_> {
             rt.DrawTextLayout(Vector2 { x: r.x, y: r.y }, &l, self.brush(c), D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
         }
     }
+    /// A held picture of the whole window, stretched about a point.
+    pub fn held(&self, b: &ID2D1Bitmap1, size: (f32, f32), about: (f32, f32), stretch: (f32, f32), shift: (f32, f32), opacity: f32) {
+        self.group(about, stretch, shift, 1.0, || unsafe { self.c.DrawBitmap(b, Some(&Rect::new(0.0, 0.0, size.0, size.1).d2d()), opacity, D2D1_INTERPOLATION_MODE_LINEAR, None, None) })
+    }
     pub fn image(&self, b: &ID2D1Bitmap1, r: Rect, opacity: f32) { unsafe { self.c.DrawBitmap(b, Some(&r.d2d()), opacity, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, None, None) } }
+    /// A picture filling a rounded shape, its longer side cut off evenly.
+    pub fn picture(&self, b: &ID2D1Bitmap1, r: Rect, radius: f32) {
+        unsafe {
+            let s = b.GetSize();
+            let k = (r.w / s.width.max(1.0)).max(r.h / s.height.max(1.0));
+            let (w, h) = (s.width * k, s.height * k);
+            let Ok(clip) = self.g.factory.CreateRoundedRectangleGeometry(&Self::rr(r, radius)) else { return };
+            self.c.PushLayer(&D2D1_LAYER_PARAMETERS1 { contentBounds: r.d2d(), geometricMask: ManuallyDrop::new(clip.cast().ok()), maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, maskTransform: Matrix3x2::identity(), opacity: 1.0, ..Default::default() }, None);
+            self.image(b, Rect::new(r.x + (r.w - w) / 2.0, r.y + (r.h - h) / 2.0, w, h), 1.0);
+            self.c.PopLayer();
+        }
+    }
     pub fn dot(&self, x: f32, y: f32, r: f32, c: Color) { unsafe { self.c.FillEllipse(&D2D1_ELLIPSE { point: Vector2 { x, y }, radiusX: r, radiusY: r }, self.brush(c)) } }
     pub fn circle(&self, x: f32, y: f32, r: f32, w: f32, c: Color) { unsafe { self.c.DrawEllipse(&D2D1_ELLIPSE { point: Vector2 { x, y }, radiusX: r, radiusY: r }, self.brush(c), w, None) } }
+    pub fn stroke(&self, a: (f32, f32), b: (f32, f32), w: f32, c: Color) { unsafe { self.c.DrawLine(Vector2 { x: a.0, y: a.1 }, Vector2 { x: b.0, y: b.1 }, self.brush(c), w, &self.g.round) } }
+    /// A filled shape with straight sides.
+    pub fn poly(&self, p: &[(f32, f32)], c: Color) {
+        unsafe {
+            let Ok(g) = self.g.factory.CreatePathGeometry() else { return };
+            let Ok(s) = g.Open() else { return };
+            let v: Vec<Vector2> = p.iter().map(|p| Vector2 { x: p.0, y: p.1 }).collect();
+            let Some((first, rest)) = v.split_first() else { return };
+            s.BeginFigure(*first, D2D1_FIGURE_BEGIN_FILLED);
+            s.AddLines(rest);
+            s.EndFigure(D2D1_FIGURE_END_CLOSED);
+            if s.Close().is_ok() { self.c.FillGeometry(&g, self.brush(c), None) }
+        }
+    }
+    /// Part of a ring from one angle to another, in degrees clockwise from the right.
+    pub fn sweep(&self, x: f32, y: f32, r: f32, w: f32, from: f32, by: f32, c: Color) {
+        if by <= 0.01 { return }
+        unsafe {
+            let at = |a: f32| { let (s, c) = a.to_radians().sin_cos(); Vector2 { x: x + r * c, y: y + r * s } };
+            let Ok(p) = self.g.factory.CreatePathGeometry() else { return };
+            let Ok(s) = p.Open() else { return };
+            s.BeginFigure(at(from), D2D1_FIGURE_BEGIN_HOLLOW);
+            s.AddArc(&D2D1_ARC_SEGMENT { point: at(from + by), size: D2D_SIZE_F { width: r, height: r }, rotationAngle: 0.0, sweepDirection: D2D1_SWEEP_DIRECTION_CLOCKWISE, arcSize: if by > 180.0 { D2D1_ARC_SIZE_LARGE } else { D2D1_ARC_SIZE_SMALL } });
+            s.EndFigure(D2D1_FIGURE_END_OPEN);
+            if s.Close().is_ok() { self.c.DrawGeometry(&p, self.brush(c), w, &self.g.round) }
+        }
+    }
     /// Part of a ring, clockwise from the top. `k` is 0 to 1.
     pub fn arc(&self, x: f32, y: f32, r: f32, w: f32, k: f32, c: Color) {
         if k <= 0.0 { return }
         if k >= 0.999 { return self.circle(x, y, r, w, c) }
-        unsafe {
-            let a = k * std::f32::consts::TAU;
-            let Ok(p) = self.g.factory.CreatePathGeometry() else { return };
-            let Ok(s) = p.Open() else { return };
-            s.BeginFigure(Vector2 { x, y: y - r }, D2D1_FIGURE_BEGIN_HOLLOW);
-            s.AddArc(&D2D1_ARC_SEGMENT { point: Vector2 { x: x + r * a.sin(), y: y - r * a.cos() }, size: D2D_SIZE_F { width: r, height: r }, rotationAngle: 0.0, sweepDirection: D2D1_SWEEP_DIRECTION_CLOCKWISE, arcSize: if k > 0.5 { D2D1_ARC_SIZE_LARGE } else { D2D1_ARC_SIZE_SMALL } });
-            s.EndFigure(D2D1_FIGURE_END_OPEN);
-            if s.Close().is_err() { return }
-            self.c.DrawGeometry(&p, self.brush(c), w, &self.g.round)
-        }
+        self.sweep(x, y, r, w, -90.0, k * 360.0, c)
     }
     pub fn clipped(&self, r: Rect, f: impl FnOnce()) { unsafe { self.c.PushAxisAlignedClip(&r.d2d(), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE); f(); self.c.PopAxisAlignedClip() } }
 }

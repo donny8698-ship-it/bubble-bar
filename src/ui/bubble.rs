@@ -1,65 +1,95 @@
-//! The water bubble: PC usage, or Tide.
-use super::{bar::*, state::*, *};
-use crate::{
-    core::{anim::track, prefs::Choice, tide::{self, Limit, Provider, SHORT_LEN, Shown, WEEK_LEN, shown, span}},
-    win::{glass::*, status::*, util::now},
-};
+//! The water bubble that comes up from the bar: gauges, notifications, or widgets.
+use super::{bar::Hit, board, gauges, state::*, *};
+use crate::{core::{anim::{Spring, track}, prefs::Choice, tide::Provider}, win::{glass::*, status::*}};
 use std::time::Instant;
+use windows::Win32::Graphics::Direct2D::ID2D1Bitmap1;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Kind { Pc, Tide }
+pub enum Kind { Gauges, Notes, Widgets }
 
-struct Vessel { value: Option<f32>, color: [Color; 2], fade: f32, name: &'static str, a: String, b: String }
-struct Text { note: Option<String>, head: Option<&'static str>, rows: Vec<(String, String)>, act: Option<(String, Act)> }
-
-#[derive(Clone, Copy, PartialEq)]
-enum Spot { Tab(Provider), Act }
+/// What can be pressed in a bubble, collected while drawing it.
+#[derive(Default)]
+pub struct Say { pub spots: Vec<(Rect, String, Act)>, pub clip: Option<Rect> }
+impl Say {
+    pub fn spot(&mut self, r: Rect, name: &str, act: Act) {
+        let r = match self.clip { Some(c) => { let (y, b) = (r.y.max(c.y), (r.y + r.h).min(c.y + c.h)); Rect::new(r.x, y, r.w, b - y) } None => r };
+        if r.h > 4.0 { self.spots.push((r, name.into(), act)) }
+    }
+    pub fn button(&mut self, d: &Pen, t: &Theme, r: Rect, name: &str, act: Act, hover: Option<&Act>) {
+        d.fill(r, r.h / 2.0, if hover == Some(&act) { t.hover.fade(1.8) } else { t.hover });
+        d.text(name, Rect::new(r.x + 8.0, r.y, r.w - 16.0, r.h), 13.0, false, t.ink, Align::Center);
+        self.spot(r, name, act);
+    }
+    pub fn round(&mut self, d: &Pen, t: &Theme, r: Rect, glyph: &str, size: f32, name: &str, act: Act, hover: Option<&Act>) {
+        if hover == Some(&act) { d.fill(r, r.h / 2.0, t.hover) }
+        d.icon(glyph, r, size, t.ink);
+        self.spot(r, name, act);
+    }
+}
 
 pub struct Bubble {
     pub glass: Glass,
     pub kind: Kind,
+    /// The button it came from.
+    pub from: Hit,
     screen: Screen,
     anchor: f32,
     left: f32,
     size: (f32, f32),
+    /// The most it may grow to.
+    room: f32,
     born: Instant,
-    filled: Instant,
     ending: Option<Instant>,
-    hover: Option<Spot>,
-    spots: Vec<(Rect, Spot)>,
+    hover: Option<Act>,
+    focus: Option<usize>,
+    spots: Vec<(Rect, String, Act)>,
+    /// The contents as a picture, while the bubble changes size.
+    held: Option<ID2D1Bitmap1>,
+    needles: (Spring, Spring),
+    scroll: Spring,
+    /// Months away from this one that the calendar shows.
+    pub month: i32,
     pub dirty: bool,
 }
 
 const M: f32 = 36.0;
-const ROW: f32 = 22.0;
 /// Seconds until the bubble has settled. Its text can be read after about half of this.
 const OPEN: f32 = 0.34;
+/// Seconds the needles take to swing right round before they fall to their figures.
+const SWING: f32 = 0.33;
 
 impl Bubble {
-    pub fn new(st: &State, screen: Screen, kind: Kind, anchor: f32, lift: f32) -> Result<Self> {
-        let w = match kind { Kind::Pc => 344.0, Kind::Tide => 304.0 };
-        let sw = (screen.all.right - screen.all.left) as f32 / screen.scale;
+    pub fn new(st: &State, screen: Screen, kind: Kind, from: Hit, anchor: f32, lift: f32) -> Result<Self> {
+        let k = screen.scale;
+        let (sw, sh) = ((screen.all.right - screen.all.left) as f32 / k, (screen.all.bottom - screen.all.top) as f32 / k);
+        let w = match kind { Kind::Gauges => gauges::W, Kind::Notes => board::NOTES_W, Kind::Widgets => board::WIDGETS_W };
         let left = (anchor - w / 2.0).clamp(12.0, (sw - w - 12.0).max(12.0));
-        let h = height(st, kind);
+        let room = (sh - FOOT - lift - 12.0 - 16.0).max(200.0);
+        // a long list of notifications scrolls instead of filling the screen
+        let room = if kind == Kind::Notes { room.min(660.0) } else { room };
+        let h = height(st, kind).min(room);
         let size = (w + 2.0 * M, h + M + 12.0 + FOOT);
-        let at = (screen.all.left + ((left - M) * screen.scale) as i32, screen.all.bottom - ((size.1 + lift) * screen.scale).round() as i32);
-        let glass = Glass::new(&st.g, POP, if kind == Kind::Pc { w!("PC usage") } else { w!("Tide") }, at, size, screen.scale, WINDOW_EX_STYLE(0))?;
-        let now = Instant::now();
-        let b = Self { glass, kind, screen, anchor, left, size: (w, h), born: now, filled: now, ending: None, hover: None, spots: vec![], dirty: true };
-        super::solid(b.glass.hwnd, screen.scale, Some(&[b.skin()]));
+        let at = (screen.all.left + ((left - M) * k) as i32, screen.all.bottom - ((size.1 + lift) * k).round() as i32);
+        let title = match kind { Kind::Gauges => w!("PC and Tide"), Kind::Notes => w!("Notifications"), Kind::Widgets => w!("Widgets") };
+        let glass = Glass::new(&st.g, POP, title, at, size, k, WINDOW_EX_STYLE(0))?;
+        let needle = || Spring::new(0.0, 2.6, 0.72);
+        let b = Self { glass, kind, from, screen, anchor, left, size: (w, h), room, born: Instant::now(), ending: None, hover: None, focus: None, spots: vec![], held: None, needles: (needle(), needle()), scroll: Spring::new(0.0, 5.0, 0.95), month: 0, dirty: true };
+        super::solid(b.glass.hwnd, k, Some(&[b.skin()]));
         Ok(b)
     }
     fn skin(&self) -> Rect { Rect::new(M, self.glass.h - FOOT - 12.0 - self.size.1, self.size.0, self.size.1) }
     pub fn id(&self) -> isize { self.glass.hwnd.0 as isize }
     pub fn screen(&self) -> Screen { self.screen }
     pub fn ending(&self) -> bool { self.ending.is_some() }
-    pub fn finish(&mut self) { if self.ending.is_none() { self.ending = Some(Instant::now()); super::solid(self.glass.hwnd, self.glass.scale, Some(&[])) } }
+    pub fn finish(&mut self) { if self.ending.is_none() { self.ending = Some(Instant::now()); self.dirty = true; super::solid(self.glass.hwnd, self.glass.scale, Some(&[])) } }
+    /// Something it shows has changed.
+    pub fn touch(&mut self) { self.dirty = true; self.held = None }
     pub fn over(&self, calm: bool) -> bool { self.ending.is_some_and(|e| calm || e.elapsed().as_secs_f32() > 0.12) }
 
-    /// The text can need more or less room after a refresh or another app is chosen.
+    /// The contents can need more or less room after news arrives.
     pub fn fit(&mut self, st: &State, lift: f32) -> Result<()> {
-        self.dirty = true;
-        let h = height(st, self.kind);
+        self.touch();
+        let h = height(st, self.kind).min(self.room);
         if h == self.size.1 { return Ok(()) }
         self.size.1 = h;
         let size = (self.size.0 + 2.0 * M, h + M + 12.0 + FOOT);
@@ -69,7 +99,7 @@ impl Bubble {
         Ok(())
     }
 
-    pub fn draw(&mut self, st: &State) -> Result<bool> {
+    pub fn draw(&mut self, st: &State, dt: f32) -> Result<bool> {
         let calm = !st.look.motion;
         let t = &st.theme;
         let age = if calm { 9.0 } else { self.born.elapsed().as_secs_f32() };
@@ -78,95 +108,79 @@ impl Bubble {
         // growing out of the button, then settling with a wobble
         let k = age / OPEN + 0.12;
         let (mut sx, mut sy) = (track(&[(0.0, 0.07), (0.22, 0.5), (0.42, 1.07), (0.58, 0.965), (0.74, 1.02), (0.88, 0.995), (1.0, 1.0)], k), track(&[(0.0, 0.07), (0.22, 0.62), (0.42, 0.96), (0.58, 1.04), (0.74, 0.985), (0.88, 1.005), (1.0, 1.0)], k));
-        // calm has no overshoot, jelly has more of it; eased in so nothing jumps
-        let feel = [0.0, 1.0, 2.3][st.prefs.choice(Choice::Feel)];
+        // calm has no overshoot, jelly has more of it; a large bubble wobbles less, so it covers the same distance
+        let feel = [0.0, 1.0, 2.3][st.prefs.choice(Choice::Feel)] * (340.0 / skin.w.max(skin.h)).min(1.0);
         let much = 1.0 + (feel - 1.0) * ((k - 0.2) / 0.22).clamp(0.0, 1.0);
         for s in [&mut sx, &mut sy] { if *s > 1.0 || k > 0.42 { *s = 1.0 + (*s - 1.0) * much } }
         let mut a = 1.0;
         if let Some(e) = self.ending {
             let p = e.elapsed().as_secs_f32() / 0.11;
-            let s = track(&[(0.0, 1.0), (0.45, 1.05), (1.0, 1.13)], p);
+            let s = track(&[(0.0, 1.0), (0.45, 1.02), (1.0, 1.06)], p);
             (sx, sy, a) = (sx * s, sy * s, track(&[(0.0, 1.0), (0.45, 0.85), (1.0, 0.0)], p));
         }
         let r = Rect::new(about.0 + (skin.x - about.0) * sx, about.1 + (skin.y - about.1) * sy, skin.w * sx, skin.h * sy);
         let w = age / (OPEN * 1.3);
         let half = (r.w / 2.0, r.h / 2.0);
+        let end = if self.kind == Kind::Gauges { 44.0 } else { 32.0 };
         let round = |v: &[(f32, f32)], h: f32| { let p = track(v, w); if p > 1.0 { p } else { h * p } };
         // below 1 the figure is a share of the half size, above 1 it is a length
-        let rx = if w < 0.42 { half.0 * track(&[(0.2, 1.0), (0.42, 0.9)], w) } else { round(&[(0.42, 90.0), (0.58, 56.0), (0.74, 40.0), (0.88, 40.0), (1.0, 38.0)], half.0) };
-        let ry = if w < 0.42 { half.1 * track(&[(0.2, 1.0), (0.42, 0.9)], w) } else { round(&[(0.42, 100.0), (0.58, 46.0), (0.74, 46.0), (0.88, 37.0), (1.0, 38.0)], half.1) };
+        let rx = if w < 0.42 { half.0 * track(&[(0.2, 1.0), (0.42, 0.9)], w) } else { round(&[(0.42, 90.0), (0.58, end + 18.0), (0.74, end + 2.0), (1.0, end)], half.0) };
+        let ry = if w < 0.42 { half.1 * track(&[(0.2, 1.0), (0.42, 0.9)], w) } else { round(&[(0.42, 100.0), (0.58, end + 8.0), (0.74, end + 8.0), (0.88, end - 1.0), (1.0, end)], half.1) };
         let shape = Shape { r, rx, ry, a };
         self.glass.panes(&st.g, &[Shape { r: r.grow(-0.4), ..shape }])?;
-        let inside = if self.ending.is_some() { (1.0 - self.ending.unwrap().elapsed().as_secs_f32() / 0.06).max(0.0) } else { ((age - 0.07) / 0.11).clamp(0.0, 1.0) };
-        let level = if calm { 1.0 } else { track(&[(0.0, 0.0), (0.6, 1.06), (0.82, 0.985), (1.0, 1.0)], (self.filled.elapsed().as_secs_f32() - 0.06) / 0.6) };
-        let vessels = vessels(st, self.kind);
-        let text = text(st, self.kind);
-        let mut spots = vec![];
-        let (hover, wave) = (self.hover, if calm { 0.0 } else { self.born.elapsed().as_secs_f32() });
-        let drops = self.drops(about, skin);
+        let inside = match self.ending { Some(e) => (1.0 - e.elapsed().as_secs_f32() / 0.06).max(0.0), None => ((age - 0.07) / 0.11).clamp(0.0, 1.0) };
+
+        let mut moving = !calm && (self.ending.is_some() || age < OPEN * 1.3 + 0.1);
+        if self.kind == Kind::Gauges {
+            let p = st.provider();
+            let read = st.tide[p as usize];
+            let short = gauges::figure(read.and_then(|r| r.short), read.map_or(0, |r| r.read_at)).0.unwrap_or(0.0);
+            for (s, v) in [(&mut self.needles.0, st.load.cpu), (&mut self.needles.1, short)] {
+                if calm { s.snap(v) }
+                // like switching the ignition on: right round, then down to the real figure
+                else if age < SWING { let k = age / SWING; s.pos = 100.0 * k * k * (3.0 - 2.0 * k); s.target = v; s.vel = 0.0; moving = true }
+                else { s.target = v; moving |= s.step(dt) & !s.land() }
+            }
+        }
+        if calm { let y = self.scroll.target; self.scroll.snap(y) } else { moving |= self.scroll.step(dt) & !self.scroll.land() }
+
+        let drops = if calm { vec![] } else { self.drops(about, skin) };
+        moving |= !drops.is_empty();
+        let mut say = Say::default();
+        let (hover, kind, month, focus) = (self.hover.as_ref(), self.kind, self.month, self.focus);
+        let (needles, scroll) = ((self.needles.0.pos, self.needles.1.pos), self.scroll.pos);
+        let contents = |d: &Pen, say: &mut Say| {
+            match kind {
+                Kind::Gauges => gauges::large(d, st, skin, needles, hover, say),
+                Kind::Notes => board::notes(d, st, skin, scroll, month, hover, say),
+                Kind::Widgets => board::widgets(d, st, skin, month, hover, say),
+            }
+            if let Some((r, ..)) = focus.and_then(|f| say.spots.get(f)) { let r = r.grow(-1.0); d.line(r, 15.0, 2.0, &d.gradient((r.x, 0.0), (r.x + r.w, 0.0), &[(0.0, t.accent), (1.0, t.accent)])) }
+        };
+        // the needles swing while the gauges open, so those are drawn afresh each time; their text is plain
+        let sizing = !calm && (sx != 1.0 || sy != 1.0 || inside < 1.0);
+        if sizing && kind != Kind::Gauges { if self.held.is_none() { self.held = Some(self.glass.hold(&st.g, |d| contents(d, &mut say))?); self.spots = std::mem::take(&mut say.spots) } } else { self.held = None }
+        let (held, size) = (self.held.as_ref(), (self.glass.w, self.glass.h));
         self.glass.draw(&st.g, |d| {
             if a > 0.0 {
                 d.shadow(shape, 14.0, 0.17);
-                d.skin(shape, &Theme { tint: if t.dark && st.look.clear { t.tint.fade(0.81) } else { t.tint }, ..*t });
+                d.skin(shape, &Theme { tint: if t.dark && st.look.clear { t.tint.fade(0.9) } else { t.tint }, ..*t });
                 // the bright patch that makes it look wet
                 let (top, low) = ((30.0 / r.h).min(0.5), (1.0 - 30.0 / r.h).max(0.5));
                 let white = |k: f32| Color(255, 255, 255, k * a);
-                d.fill_shape(Shape { r: r.grow(-1.0), ..shape }, &d.gradient((r.x, r.y), (r.x, r.y + r.h), &[(0.0, white(0.17)), (top, white(0.0)), (low, white(0.0)), (1.0, white(0.10))]));
+                d.fill_shape(Shape { r: r.grow(-1.0), ..shape }, &d.gradient((r.x, r.y), (r.x, r.y + r.h), &[(0.0, white(0.15)), (top, white(0.0)), (low, white(0.0)), (1.0, white(0.09))]));
             }
-            d.group(about, (sx, sy), (0.0, 6.0 * (1.0 - inside)), inside, || {
-                let mut y = skin.y + 20.0;
-                if self.kind == Kind::Tide {
-                    let w = (skin.w - 36.0) / 3.0;
-                    d.fill(Rect::new(skin.x + 18.0, y - 4.0, skin.w - 36.0, 30.0), 15.0, t.sheet);
-                    for (i, p) in Provider::ALL.into_iter().enumerate() {
-                        let r = Rect::new(skin.x + 18.0 + w * i as f32, y - 4.0, w, 30.0);
-                        let on = st.provider() == p;
-                        if on || hover == Some(Spot::Tab(p)) { d.fill(r, 15.0, if on { t.hover } else { t.sheet }) }
-                        d.text(p.name(), r, 12.5, on, if on { t.ink } else { t.dim }, Align::Center);
-                        spots.push((r, Spot::Tab(p)));
-                    }
-                    y += 40.0;
-                }
-                let step = (skin.w - 36.0) / vessels.len() as f32;
-                for (i, v) in vessels.iter().enumerate() {
-                    let cx = skin.x + 18.0 + step * (i as f32 + 0.5);
-                    d.dot(cx, y + 40.0, 39.5, if t.dark { Color(0, 0, 0, 0.22) } else { Color(255, 255, 255, 0.55) });
-                    if let Some(n) = v.value { d.water(cx, y + 40.0, 40.0, (n / 100.0).max(0.02) * level, wave, level_color(v.color, n, t).fade(v.fade)) }
-                    d.circle(cx, y + 40.0, 39.5, 1.0, t.line);
-                    let s = v.value.map_or("–".into(), |n| format!("{n:.0}%"));
-                    let box_ = Rect::new(cx - 40.0, y, 80.0, 80.0);
-                    let halo = if t.dark { Color(0, 0, 0, 0.22) } else { Color(255, 255, 255, 0.5) };
-                    for (dx, dy) in [(-1.0, 0.0), (1.0, 0.0), (0.0, -1.0), (0.0, 1.0)] { d.text(&s, Rect::new(box_.x + dx, box_.y + dy, 80.0, 80.0), 19.0, true, halo, Align::Center) }
-                    d.text(&s, box_, 19.0, true, t.ink, Align::Center);
-                    let line = |s: &str, dy: f32, size: f32, bold: bool, c: Color| d.text(s, Rect::new(cx - step / 2.0, y + dy, step, 17.0), size, bold, c, Align::Center);
-                    line(v.name, 87.0, 13.0, true, t.ink);
-                    line(&v.a, 104.0, 12.0, false, t.dim);
-                    line(&v.b, 120.0, 12.0, false, t.dim);
-                }
-                y += 138.0 + 12.0;
-                d.fill(Rect::new(skin.x + 22.0, y, skin.w - 44.0, 1.0), 0.0, t.line);
-                y += 10.0;
-                let line = |y: f32| Rect::new(skin.x + 22.0, y, skin.w - 44.0, ROW);
-                if let Some(n) = &text.note { for s in n.lines() { d.text(s, line(y), 12.5, false, t.dim, Align::Left); y += ROW - 3.0 } }
-                if let Some(h) = text.head { d.text(h, line(y), 12.0, false, t.dim, Align::Left); y += ROW }
-                for (a, b) in &text.rows { d.text(a, line(y), 12.5, false, t.dim, Align::Left); d.text(b, line(y), 12.5, false, t.ink, Align::Right); y += ROW }
-                if let Some((s, _)) = &text.act {
-                    let r = Rect::new(skin.x + 18.0, skin.y + skin.h - 48.0, skin.w - 36.0, 36.0);
-                    d.fill(r, 18.0, if hover == Some(Spot::Act) { t.hover.fade(1.7) } else { t.hover });
-                    d.text(s, r, 13.0, false, t.ink, Align::Center);
-                    spots.push((r, Spot::Act));
-                }
-            });
+            let rise = (0.0, 6.0 * (1.0 - inside));
+            match held { Some(b) => d.held(b, size, about, (sx, sy), rise, inside), None => d.group(about, (sx, sy), rise, inside, || contents(d, &mut say)) }
             for (x, y, r, a) in &drops {
                 d.dot(*x, *y, *r, Color(255, 255, 255, 0.16 * a));
                 d.dot(*x - r * 0.3, *y - r * 0.35, r * 0.34, Color(255, 255, 255, 0.75 * a));
                 d.circle(*x, *y, *r, 1.0, if t.dark { Color(255, 255, 255, 0.65 * a) } else { Color(20, 60, 100, 0.35 * a) });
             }
         })?;
-        self.spots = spots;
-        self.dirty = false;
-        // the water keeps moving while the bubble is open
-        Ok(!calm)
+        if self.held.is_none() { self.spots = say.spots }
+        self.dirty = moving;
+        Ok(moving)
     }
 
     /// Droplets: up from the button on opening, outwards on popping. `(x, y, radius, opacity)`.
@@ -191,74 +205,39 @@ impl Bubble {
     pub fn event(&mut self, e: &Ev, st: &State) -> Option<Act> {
         if self.ending() { return None }
         let (x, y) = e.at(self.glass.scale);
-        let hit = self.spots.iter().find(|s| s.0.has(x, y)).map(|s| s.1);
+        // later ones are drawn on top
+        let hit = self.spots.iter().rfind(|s| s.0.has(x, y)).map(|s| s.2.clone());
         match e.msg {
-            WM_MOUSEMOVE => { self.hover = hit; None }
-            WM_MOUSELEAVE => { self.hover = None; None }
-            WM_LBUTTONUP => match hit? { Spot::Tab(p) => Some(self.pick(p, st)), Spot::Act => text(st, self.kind).act.map(|a| a.1) },
-            WM_KEYDOWN => match VIRTUAL_KEY(e.w as u16) {
-                VK_ESCAPE => Some(Act::CloseMenu),
-                VK_RETURN | VK_SPACE => text(st, self.kind).act.map(|a| a.1),
-                k @ (VK_LEFT | VK_RIGHT) if self.kind == Kind::Tide => { let i = st.provider() as usize + if k == VK_RIGHT { 1 } else { 2 }; Some(self.pick(Provider::ALL[i % 3], st)) }
-                _ => None,
-            },
+            WM_MOUSEMOVE => { if hit != self.hover { self.hover = hit; self.dirty = true } if self.focus.take().is_some() { self.dirty = true } None }
+            WM_MOUSELEAVE => { self.hover = None; self.dirty = true; None }
+            WM_LBUTTONUP => hit,
+            WM_MOUSEWHEEL => { self.roll((e.w >> 16) as i16 as f32 / -120.0 * 90.0, st); None }
+            WM_KEYDOWN => {
+                let shift = unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0;
+                let n = self.spots.len();
+                self.dirty = true;
+                match VIRTUAL_KEY(e.w as u16) {
+                    VK_ESCAPE => return Some(Act::CloseMenu),
+                    VK_TAB if n > 0 => { self.focus = Some(match (self.focus, shift) { (None, false) => 0, (None, true) => n - 1, (Some(f), false) => (f + 1) % n, (Some(f), true) => (f + n - 1) % n }) }
+                    VK_RETURN | VK_SPACE => return self.focus.and_then(|f| self.spots.get(f)).map(|s| s.2.clone()),
+                    k @ (VK_LEFT | VK_RIGHT) if self.kind == Kind::Gauges => { let i = st.provider() as usize + if k == VK_RIGHT { 1 } else { 2 }; return Some(Act::Pick(Provider::ALL[i % 3])) }
+                    k @ (VK_LEFT | VK_RIGHT) => return Some(Act::Month(if k == VK_RIGHT { 1 } else { -1 })),
+                    VK_DOWN => self.roll(60.0, st),
+                    VK_UP => self.roll(-60.0, st),
+                    _ => {}
+                }
+                None
+            }
             _ => None,
         }
     }
-    fn pick(&mut self, p: Provider, st: &State) -> Act { if p != st.provider() { self.filled = Instant::now() - std::time::Duration::from_millis(200) } Act::Pick(p) }
+    fn roll(&mut self, by: f32, st: &State) {
+        if self.kind != Kind::Notes { return }
+        self.scroll.target = (self.scroll.target + by).clamp(0.0, (board::notes_height(st) - self.size.1).max(0.0));
+        self.dirty = true;
+    }
+    /// Keeps the list from being scrolled past its new end.
+    pub fn settle(&mut self, st: &State) { self.roll(0.0, st) }
 }
 
-fn height(st: &State, k: Kind) -> f32 {
-    let t = text(st, k);
-    20.0 + if k == Kind::Tide { 40.0 } else { 0.0 } + 138.0 + 22.0 + t.note.as_ref().map_or(0.0, |n| n.lines().count() as f32 * (ROW - 3.0)) + if t.head.is_some() { ROW } else { 0.0 } + t.rows.len() as f32 * ROW + if t.act.is_some() { 11.0 + 48.0 } else { 14.0 }
-}
-
-fn vessels(st: &State, k: Kind) -> Vec<Vessel> {
-    let c = rings(st.prefs.choice(Choice::Rings));
-    match k {
-        Kind::Pc => {
-            let l = &st.load;
-            vec![
-                Vessel { value: Some(l.cpu), color: c[0], fade: 1.0, name: "Processor", a: st.cpu.0.clone(), b: if st.cpu.1 > 0 { format!("{} cores", st.cpu.1) } else { String::new() } },
-                Vessel { value: Some(l.mem()), color: c[1], fade: 1.0, name: "Memory", a: format!("{} in use", gb(l.mem_used)), b: format!("of {}", gb(l.mem_total)) },
-                Vessel { value: Some(l.disk()), color: c[2], fade: 1.0, name: "Drive C:", a: format!("{} free", gb(l.disk_free)), b: format!("of {}", gb(l.disk_total)) },
-            ]
-        }
-        Kind::Tide => {
-            let r = st.tide[st.provider() as usize];
-            let one = |l: Option<Limit>, color, name| {
-                let t = now();
-                let (value, fade) = match shown(l, r.map_or(0, |r| r.read_at), t) { Shown::Fresh(v) => (Some(v), 1.0), Shown::Stale(v) => (Some(v), 0.55), Shown::Unknown => (None, 1.0) };
-                let at = l.and_then(|l| l.resets_at).filter(|_| value.is_some());
-                Vessel { value, color, fade, name, a: at.map_or("not available".into(), |a| format!("resets {}", when(a, t))), b: at.map_or(String::new(), |a| format!("in {}", span(a - t))) }
-            };
-            vec![one(r.and_then(|r| r.short), c[3], "5-hour limit"), one(r.and_then(|r| r.week), c[4], "Weekly limit")]
-        }
-    }
-}
-
-fn text(st: &State, k: Kind) -> Text {
-    if k == Kind::Pc {
-        let rows = if st.top.is_empty() { vec![(" ".into(), String::new()); 4] } else { st.top.iter().map(|(n, b)| (n.clone(), gb(*b))).collect() };
-        return Text { note: None, head: Some("Using the most memory"), rows, act: Some(("Open Task Manager".into(), Act::Open(crate::win::apps::task_manager()))) };
-    }
-    let p = st.provider();
-    let act = st.provider_app(p).map(|a| (format!("Open {}", a.name), Act::Open(a.id.clone())));
-    let t = now();
-    let Some(r) = st.tide[p as usize] else {
-        let note = match p {
-            Provider::Claude => "No figures yet. They appear here after\nClaude Code runs in a terminal with\nbubble-tide as its status line.",
-            Provider::ChatGpt => "No figures yet. They appear here after\nyou use Codex on this PC.",
-            Provider::Gemini => "No figures yet. They appear here after\nGoogle's Antigravity runs in a terminal\nwith bubble-tide as its status line.",
-        };
-        return Text { note: Some(note.into()), head: None, rows: vec![], act };
-    };
-    let live = |l: Option<Limit>| l.filter(|_| shown(l, r.read_at, t) != Shown::Unknown);
-    let mut rows = vec![];
-    for (n, l, len) in [("5-hour period passed", live(r.short), SHORT_LEN), ("Week passed", live(r.week), WEEK_LEN)] {
-        if let Some(v) = l.and_then(|l| tide::passed(l, len, t)) { rows.push((n.to_string(), format!("{v:.0}%"))) }
-    }
-    let note = rows.is_empty().then(|| "The limits have started again since the\nlast reading, so it no longer applies.".to_string());
-    rows.push(("Last read".into(), if t - r.read_at < 60 { "just now".into() } else if t - r.read_at < 86400 { format!("{} ago", span(t - r.read_at)) } else { when(r.read_at, t) }));
-    Text { note, head: None, rows, act }
-}
+fn height(st: &State, k: Kind) -> f32 { match k { Kind::Gauges => gauges::H, Kind::Notes => board::notes_height(st), Kind::Widgets => board::WIDGETS_H } }

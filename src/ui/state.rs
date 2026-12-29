@@ -1,8 +1,9 @@
 //! Everything the windows show, kept in one place.
 use crate::{
-    core::{prefs::{Choice, Level, Prefs}, search, tide::{self, Provider, Reading}, tree::{self, Node}},
-    win::{apps::App, glass::*, icons::{self, Image}, meters::{self, Load}, recent, shell, status::*, tray, util::*, windows::Win},
+    core::{prefs::{Choice, Level, Prefs, Switch}, search, tide::{self, Provider, Reading}, tree::{self, Node}},
+    win::{apps::App, glass::*, icons::{self, Image}, media::Playing, meters::{self, Load}, notes::Note, recent, shell, status::*, tray, util::*, windows::Win},
 };
+use super::board;
 use serde_json::{Value, json};
 use std::{cell::RefCell, collections::HashMap, sync::mpsc::{Receiver, Sender, channel}};
 use windows::Win32::Graphics::Direct2D::ID2D1Bitmap1;
@@ -45,6 +46,9 @@ impl Images {
     }
 }
 
+/// File Explorer's id. It has a button of its own beside Start.
+pub const EXPLORER: &str = "Microsoft.Windows.Explorer";
+
 pub struct TrayIcon { pub i: tray::Icon, pub image: Option<ID2D1Bitmap1>, pub shown: bool }
 
 pub struct State {
@@ -54,6 +58,16 @@ pub struct State {
     pub prefs: Prefs,
     pub images: Images,
     pub groups: Vec<Group>,
+    /// File Explorer and its windows, when it is not among the apps.
+    pub files: Group,
+    pub notes: Vec<Note>,
+    /// Whether Windows lets us read notifications; none until it has answered.
+    pub notes_ok: Option<bool>,
+    /// Notifications that came since the list was last opened.
+    pub unread: usize,
+    pub media: Option<Playing>,
+    pub art: Option<ID2D1Bitmap1>,
+    pub week: board::Week,
     order: Vec<String>,
     pub pins: Vec<String>,
     pub start_pins: Vec<String>,
@@ -112,7 +126,7 @@ impl State {
         let look = look();
         let prefs = Prefs::load(s.get("look"));
         Ok(Self {
-            g: Gfx::new()?, theme: theme(look, &prefs), look, prefs, images: Images::new(wake), groups: vec![], order: pins.clone().unwrap_or_default(), fresh: pins.is_none(),
+            g: Gfx::new()?, theme: theme(look, &prefs), look, prefs, images: Images::new(wake), groups: vec![], files: explorer("File Explorer"), notes: vec![], notes_ok: None, unread: 0, media: None, art: None, week: board::week(), order: pins.clone().unwrap_or_default(), fresh: pins.is_none(),
             start_pins: list("start_pins").unwrap_or_default(), pins: pins.unwrap_or_default(), wins: vec![], flashing: vec![], front: 0,
             load: Load::default(), cpu: meters::processor(), top: vec![], tide: [None; 3],
             pick: s.get("tide").and_then(Value::as_str).and_then(|k| Provider::ALL.into_iter().find(|p| p.key() == k)),
@@ -129,12 +143,14 @@ impl State {
     pub fn renew(&mut self) -> windows::core::Result<()> {
         self.g = Gfx::new()?;
         self.images.have.borrow_mut().clear();
+        self.art = None;
         for t in &mut self.tray { t.image = t.i.image.as_ref().and_then(|i| self.g.bitmap(i.w, i.h, &i.px).ok()) }
         Ok(())
     }
     pub fn new_icons(&self) -> bool { self.images.collect(&self.g) }
     pub fn set_look(&mut self, l: Look) -> bool { if l == self.look { return false } self.look = l; self.theme = theme(l, &self.prefs); true }
-    pub fn set_prefs(&mut self, p: Prefs) { self.prefs = p; self.theme = theme(self.look, &p) }
+    pub fn set_prefs(&mut self, p: Prefs) { self.prefs = p; self.theme = theme(self.look, &p); self.regroup(); }
+    pub fn files_apart(&self) -> bool { self.prefs.on(Switch::Files) }
     /// Whose usage was asked for; none means whichever was used last.
     pub fn picked(&self) -> Option<Provider> { self.pick }
 
@@ -161,7 +177,7 @@ impl State {
     pub fn app_named(&self, names: &[&str]) -> Option<&App> { names.iter().find_map(|n| self.apps.iter().find(|a| a.name.eq_ignore_ascii_case(n))) }
 
     fn id_of(&self, w: &Win) -> String {
-        if w.exe.to_lowercase().ends_with("\\windows\\explorer.exe") && !self.by_id.contains_key(&w.app.to_lowercase()) { return "Microsoft.Windows.Explorer".into() }
+        if w.exe.to_lowercase().ends_with("\\windows\\explorer.exe") && !self.by_id.contains_key(&w.app.to_lowercase()) { return EXPLORER.into() }
         self.find(&w.app, &w.exe).map(|i| self.apps[i].id.clone()).unwrap_or_else(|| w.app.clone())
     }
     pub fn set_windows(&mut self, w: Vec<Win>) -> bool { self.wins = w; self.regroup() }
@@ -182,10 +198,10 @@ impl State {
         for i in self.pins.iter().chain(ids.iter().rev()) { if !self.order.contains(i) { self.order.push(i.clone()) } }
         self.order.retain(|o| self.pins.contains(o) || ids.contains(o));
         self.flashing.retain(|h| self.wins.iter().any(|w| w.hwnd == *h));
-        let new: Vec<Group> = self.order.iter().map(|id| {
+        let mut new: Vec<Group> = self.order.iter().map(|id| {
             let wins: Vec<Win> = self.wins.iter().zip(&ids).filter(|(_, i)| *i == id).map(|(w, _)| w.clone()).collect();
             let exe = wins.first().map(|w| w.exe.clone()).or_else(|| self.pin_files.get(id).cloned()).unwrap_or_default();
-            let name = self.app(id).map(|a| a.name.clone()).or_else(|| self.groups.iter().find(|g| g.id == *id && !g.name.is_empty()).map(|g| g.name.clone()))
+            let name = self.app(id).map(|a| a.name.clone()).or_else(|| self.groups.iter().chain([&self.files]).find(|g| g.id == *id && !g.name.is_empty()).map(|g| g.name.clone()))
                 .unwrap_or_else(|| if exe.is_empty() { id.clone() } else { meters::nice_name(&exe) });
             let mut wins = wins;
             // keep the order windows were opened in, whichever is in front now
@@ -193,14 +209,18 @@ impl State {
             Group { id: id.clone(), name, exe, pinned: self.pins.contains(id), flash: wins.iter().any(|w| self.flashing.contains(&w.hwnd)), wins }
         }).collect();
         self.pin_files = new.iter().filter(|g| g.pinned && !g.exe.is_empty() && self.app(&g.id).is_none()).map(|g| (g.id.clone(), g.exe.clone())).collect();
-        let shape = |g: &[Group]| g.iter().map(|g| (g.id.clone(), g.wins.len(), g.pinned, g.flash)).collect::<Vec<_>>();
-        let changed = shape(&new) != shape(&self.groups);
+        let mut files = None;
+        if self.files_apart() && let Some(i) = new.iter().position(|g| g.id == EXPLORER) { files = Some(new.remove(i)) }
+        let files = files.unwrap_or_else(|| explorer(self.app(EXPLORER).map_or("File Explorer", |a| &a.name)));
+        let shape = |g: &[Group], f: &Group| g.iter().chain([f]).map(|g| (g.id.clone(), g.wins.len(), g.pinned, g.flash)).collect::<Vec<_>>();
+        let changed = shape(&new, &files) != shape(&self.groups, &self.files);
         self.groups = new;
+        self.files = files;
         changed
     }
     pub fn set_front(&mut self, h: isize) { self.front = h; self.flashing.retain(|x| *x != h); self.regroup(); }
     pub fn flash(&mut self, h: isize) -> bool { if h == self.front || self.flashing.contains(&h) { return false } self.flashing.push(h); self.regroup() }
-    pub fn group(&self, id: &str) -> Option<&Group> { self.groups.iter().find(|g| g.id == id) }
+    pub fn group(&self, id: &str) -> Option<&Group> { self.groups.iter().find(|g| g.id == id).or_else(|| (id == EXPLORER && self.files_apart()).then_some(&self.files)) }
     pub fn is_front(&self, g: &Group) -> bool { g.wins.iter().any(|w| w.hwnd == self.front) }
     pub fn group_icon(&self, g: &Group) -> Option<ID2D1Bitmap1> { self.images.get(&g.id, &g.exe, g.wins.first().map_or(0, |w| w.hwnd)) }
 
@@ -213,9 +233,12 @@ impl State {
     }
     pub fn start_pin(&mut self, id: &str, on: bool) { self.start_pins.retain(|p| p != id); if on { self.start_pins.push(id.into()) } self.save() }
     pub fn move_app(&mut self, id: &str, to: usize) {
-        let Some(from) = self.order.iter().position(|o| o == id) else { return };
-        let x = self.order.remove(from);
-        self.order.insert(to.min(self.order.len()), x);
+        // places are counted among the apps shown, which can be fewer than those kept in order
+        let (Some(from), Some(over)) = (self.groups.iter().position(|g| g.id == id), self.groups.get(to).map(|g| g.id.clone())) else { return };
+        if over == id { return }
+        self.order.retain(|o| o != id);
+        let at = self.order.iter().position(|o| *o == over).unwrap_or(self.order.len());
+        self.order.insert((at + (from < to) as usize).min(self.order.len()), id.into());
         self.keep_pin_order();
         self.regroup();
         self.save();
@@ -245,6 +268,11 @@ impl State {
         self.app_named(match p { Provider::Claude => &["Claude"], Provider::ChatGpt => &["ChatGPT", "Codex"], Provider::Gemini => &["Gemini", "Antigravity", "Google Antigravity"] })
     }
     pub fn search(&self, q: &str, max: usize) -> Vec<usize> { search::find(&self.apps, |a| &a.name, q, max) }
+}
+
+fn explorer(name: &str) -> Group {
+    let exe = format!("{}\\explorer.exe", std::env::var("SystemRoot").unwrap_or("C:\\Windows".into()));
+    Group { id: EXPLORER.into(), name: name.into(), exe, wins: vec![], pinned: false, flash: false }
 }
 
 /// Windows' own accent colour.

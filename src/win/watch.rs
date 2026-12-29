@@ -6,7 +6,7 @@ use windows::{Win32::{Foundation::*, System::LibraryLoader::GetModuleHandleW, UI
 /// A window wants attention (`HSHELL_REDRAW` with the high bit set).
 const HSHELL_FLASH: u32 = 0x8006;
 
-pub enum Seen { Windows(Vec<Win>), Front(isize), Flash(isize) }
+pub enum Seen { Windows(Vec<Win>), Front(isize), Flash(isize), Toast }
 
 struct Watch { to: Sender<Seen>, wake: Wake, last: Vec<Win>, front: isize, shell: u32, hwnd: HWND, due: bool }
 thread_local! { static W: RefCell<Option<Watch>> = const { RefCell::new(None) }; }
@@ -55,6 +55,7 @@ fn front() {
 extern "system" fn event(_: HWINEVENTHOOK, e: u32, h: HWND, object: i32, child: i32, _: u32, _: u32) {
     if object != OBJID_WINDOW.0 || child != 0 { return }
     if e == EVENT_SYSTEM_FOREGROUND { front(); soon(); return }
+    if e == EVENT_OBJECT_UNCLOAKED && super::taskbar::popup() == Some(h) { W.with_borrow(|w| if let Some(w) = w { let _ = w.to.send(Seen::Toast); w.wake.now() }); return }
     // only whole windows matter, and only visible ones can change the taskbar by renaming
     unsafe {
         if e != EVENT_OBJECT_DESTROY && GetAncestor(h, GA_ROOT) != h { return }

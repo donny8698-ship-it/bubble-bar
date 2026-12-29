@@ -29,13 +29,13 @@ pub struct Custom {
 
 const M: f32 = 24.0;
 const W: f32 = 520.0;
-const H: f32 = 436.0;
+const H: f32 = 488.0;
 const HEAD: f32 = 58.0;
 const ROW: f32 = 52.0;
 const TABS: [&str; 4] = ["Glass", "Shape", "Buttons", "Behaviour"];
 /// Colours mixed into the glass, in the order of the tint options. The first leaves it as it is.
 pub const TINTS: [(u8, u8, u8); 7] = [(120, 130, 145), (24, 104, 196), (10, 142, 138), (112, 74, 214), (206, 58, 116), (212, 92, 30), (74, 136, 60)];
-const BUTTONS: [(&str, Switch); 7] = [("Search", Switch::Search), ("Task View", Switch::Tasks), ("PC usage", Switch::Pc), ("Tide", Switch::Tide), ("Weather", Switch::Weather), ("Date", Switch::Date), ("Bell", Switch::Bell)];
+const BUTTONS: [(&str, Switch); 8] = [("Search", Switch::Search), ("Task View", Switch::Tasks), ("File Explorer", Switch::Files), ("PC usage", Switch::Pc), ("Tide", Switch::Tide), ("Weather", Switch::Weather), ("Date", Switch::Date), ("Bell", Switch::Bell)];
 
 impl Custom {
     pub fn new(st: &State, screen: Screen, lift: f32) -> Result<Self> {
@@ -167,7 +167,7 @@ impl Custom {
                         label(l, "Tide shows", if st.picked().is_none() { "Whichever you used last" } else { "" });
                         let names = ["Latest", Provider::ALL[0].name(), Provider::ALL[1].name(), Provider::ALL[2].name()];
                         spots.extend(options(d, t, right(l, 288.0, 32.0), &names, st.picked().map_or(0, |p| p as usize + 1), at(Ctl::Source(0)), hover, Ctl::Source));
-                        for (n, (name, c)) in [("Icons grow when pointed at", Ctl::Flip(Switch::Grow)), ("Windows key opens this Start menu", Ctl::Flip(Switch::Keys)), ("Open Bubble Bar when I sign in", Ctl::SignIn)].into_iter().enumerate() {
+                        for (n, (name, c)) in [("Icons grow when pointed at", Ctl::Flip(Switch::Grow)), ("Windows key opens this Start menu", Ctl::Flip(Switch::Keys)), ("Bubble Bar shows notifications", Ctl::Flip(Switch::Notes)), ("Open Bubble Bar when I sign in", Ctl::SignIn)].into_iter().enumerate() {
                             let l = line(n + 2);
                             d.text(name, Rect::new(l.x, l.y, 380.0, ROW), 13.5, false, t.ink, Align::Left);
                             toggle(d, t, right(l, 46.0, 26.0), at(c), hover == Some(c));

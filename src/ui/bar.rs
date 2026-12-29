@@ -7,7 +7,7 @@ use crate::{
 use std::time::Instant;
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub enum Hit { Start, Search, TaskView, App(String), More, Pc, Tide, Weather, Hidden, Tray(Key), Language, Status, Clock, Bell, Desktop }
+pub enum Hit { Start, Search, TaskView, App(String), More, Dash, Weather, Hidden, Tray(Key), Language, Status, Clock, Bell, Desktop }
 
 struct Press { hit: Hit, x: f32, moved: bool }
 pub struct Bar {
@@ -19,6 +19,8 @@ pub struct Bar {
     size: HashMap<Hit, Spring>,
     hop: Option<(String, Instant)>,
     slide: HashMap<Part, (Spring, Spring)>,
+    /// The drop of light behind the launch buttons: where, and how bright.
+    bead: (Spring, Spring),
     pub focus: Option<usize>,
     pub open: Option<Hit>,
     pub dirty: bool,
@@ -27,14 +29,15 @@ pub struct Bar {
     pitch: f32,
 }
 
-/// Colours for processor, memory, drive, 5-hour and weekly rings; each for a dark and a light background.
-pub fn rings(n: usize) -> [[Color; 2]; 5] {
+/// Colours for processor, memory, drive, 5-hour and weekly, then the far ends of the processor's and the 5-hour dial;
+/// each for a dark and a light background.
+pub fn rings(n: usize) -> [[Color; 2]; 7] {
     let c = |d: (u8, u8, u8), l: (u8, u8, u8)| [Color(d.0, d.1, d.2, 1.0), Color(l.0, l.1, l.2, 1.0)];
     match n {
-        1 => [c((255, 122, 89), (214, 74, 38)), c((255, 110, 150), (206, 44, 98)), c((190, 140, 255), (128, 78, 214)), c((255, 150, 96), (208, 92, 32)), c((236, 104, 134), (188, 52, 90))],
-        2 => [c((92, 200, 255), (0, 118, 190)), c((64, 224, 208), (0, 140, 130)), c((120, 236, 160), (30, 140, 76)), c((84, 190, 255), (0, 110, 196)), c((74, 216, 196), (0, 136, 122))],
-        3 => { let g = |k: f32| [Color(255, 255, 255, k), Color(13, 15, 18, k)]; [g(0.95), g(0.72), g(0.52), g(0.95), g(0.62)] }
-        _ => [c((76, 176, 255), (10, 120, 214)), c((69, 217, 189), (11, 156, 131)), c((179, 155, 255), (122, 87, 224)), c((240, 144, 107), (207, 95, 55)), c((189, 138, 120), (168, 105, 77))],
+        1 => [c((255, 122, 89), (214, 74, 38)), c((255, 110, 150), (206, 44, 98)), c((190, 140, 255), (128, 78, 214)), c((255, 150, 96), (208, 92, 32)), c((236, 104, 134), (188, 52, 90)), c((255, 196, 110), (190, 110, 10)), c((255, 210, 120), (178, 116, 16))],
+        2 => [c((92, 200, 255), (0, 118, 190)), c((64, 224, 208), (0, 140, 130)), c((120, 236, 160), (30, 140, 76)), c((84, 190, 255), (0, 110, 196)), c((74, 216, 196), (0, 136, 122)), c((110, 240, 214), (0, 140, 120)), c((130, 236, 255), (0, 128, 168))],
+        3 => { let g = |k: f32| [Color(255, 255, 255, k), Color(13, 15, 18, k)]; [g(0.95), g(0.72), g(0.52), g(0.95), g(0.62), g(0.95), g(0.95)] }
+        _ => [c((76, 176, 255), (10, 120, 214)), c((69, 217, 189), (11, 156, 131)), c((179, 155, 255), (122, 87, 224)), c((240, 144, 107), (207, 95, 55)), c((189, 138, 120), (168, 105, 77)), c((111, 240, 224), (11, 143, 134)), c((255, 192, 138), (179, 112, 31))],
     }
 }
 const AMBER: [Color; 2] = [Color(255, 176, 46, 1.0), Color(194, 120, 0, 1.0)];
@@ -44,12 +47,15 @@ pub fn level_color(c: [Color; 2], v: f32, t: &Theme) -> Color { (if v >= 90.0 { 
 const TOP: f32 = 2.0;
 const H: f32 = layout::PILL;
 const PAD: f32 = 7.0;
+/// One launch button, and the space at each end of their pill.
+const LAUNCH: f32 = 44.0;
+const ENDS: f32 = 5.0;
 
 impl Bar {
     pub fn new(st: &State, screen: Screen, lift: f32) -> Result<Self> {
         let (at, size) = Self::spot(&screen, lift);
         let glass = Glass::new(&st.g, BAR, w!("Bubble Bar"), at, size, screen.scale, WS_EX_NOACTIVATE)?;
-        Ok(Self { glass, screen, hits: vec![], hover: None, press: None, size: HashMap::new(), hop: None, slide: HashMap::new(), focus: None, open: None, dirty: true, away: false, pitch: layout::PITCH })
+        Ok(Self { glass, screen, hits: vec![], hover: None, press: None, size: HashMap::new(), hop: None, slide: HashMap::new(), bead: (Spring::new(0.0, 3.6, 0.62), Spring::new(0.0, 4.0, 0.95)), focus: None, open: None, dirty: true, away: false, pitch: layout::PITCH })
     }
     fn spot(s: &Screen, lift: f32) -> ((i32, i32), (f32, f32)) {
         ((s.all.left, s.all.bottom - ((FOOT + lift) * s.scale).round() as i32), ((s.all.right - s.all.left) as f32 / s.scale, FOOT))
@@ -79,7 +85,11 @@ impl Bar {
         let (rad, icon) = (p.level(Level::Round), p.level(Level::Icon));
         let pitch = icon + 14.0;
         self.pitch = pitch;
-        let l = layout::layout(self.glass.w, st.groups.len(), Widths { search: if p.on(Switch::Search) { 176.0 } else { 0.0 }, weather: temp.as_ref().filter(|_| p.on(Switch::Weather)).map_or(0.0, |s| 2.0 * PAD + 40.0 + tw(s, false)), tray, date: if p.on(Switch::Date) { date } else { 0.0 }, pc: main && p.on(Switch::Pc), tide: main && p.on(Switch::Tide), tasks: p.on(Switch::Tasks), bell: p.on(Switch::Bell), gap: p.level(Level::Gap), pitch, place: p.choice(Choice::Place) });
+        let mut launch = vec![Hit::Start];
+        for (s, h) in [(Switch::Search, Hit::Search), (Switch::Tasks, Hit::TaskView), (Switch::Files, Hit::App(EXPLORER.into()))] { if p.on(s) { launch.push(h) } }
+        let (pc, tide) = (main && p.on(Switch::Pc), main && p.on(Switch::Tide));
+        let bars = if pc { gauges::BARS } else { 0.0 };
+        let l = layout::layout(self.glass.w, st.groups.len(), Widths { launch: 2.0 * ENDS + LAUNCH * launch.len() as f32, dash: gauges::CELL * (pc as u32 + tide as u32) as f32 + bars, bars, weather: if !p.on(Switch::Weather) { 0.0 } else { temp.as_ref().filter(|s| !s.is_empty()).map_or(H, |s| 2.0 * PAD + 40.0 + tw(s, false)) }, tray, date: if p.on(Switch::Date) { date } else { 0.0 }, bell: p.on(Switch::Bell), gap: p.level(Level::Gap), pitch, place: p.choice(Choice::Place) });
 
         // glide to new places
         let mut moving = false;
@@ -98,11 +108,8 @@ impl Bar {
         self.hits.clear();
         for (p, r) in &pills {
             match p {
-                Part::Start => self.hits.push((*r, Hit::Start)),
-                Part::Search => self.hits.push((*r, Hit::Search)),
-                Part::TaskView => self.hits.push((*r, Hit::TaskView)),
-                Part::Pc => self.hits.push((*r, Hit::Pc)),
-                Part::Tide => self.hits.push((*r, Hit::Tide)),
+                Part::Launch => for (i, h) in launch.iter().enumerate() { self.hits.push((Rect::new(r.x + ENDS + i as f32 * LAUNCH, TOP, LAUNCH, H), h.clone())) },
+                Part::Dash => self.hits.push((*r, Hit::Dash)),
                 Part::Weather => self.hits.push((*r, Hit::Weather)),
                 Part::Bell => self.hits.push((*r, Hit::Bell)),
                 Part::Apps => {
@@ -123,9 +130,10 @@ impl Bar {
 
         // icon sizes
         for (_, h) in &self.hits {
-            let want = if !matches!(h, Hit::App(_) | Hit::Start | Hit::More) || !st.look.motion { 1.0 }
+            let first = launch.contains(h);
+            let want = if !matches!(h, Hit::App(_) | Hit::More) && !first || !st.look.motion { 1.0 }
                 else if self.press.as_ref().is_some_and(|p| p.hit == *h && !p.moved) { 0.9 }
-                else if self.hover.as_ref() == Some(h) && st.prefs.on(Switch::Grow) { 1.2 } else { 1.0 };
+                else if self.hover.as_ref() == Some(h) && st.prefs.on(Switch::Grow) { if first { 1.14 } else { 1.2 } } else { 1.0 };
             if let Some(s) = self.size.get_mut(h) { s.target = want; moving |= s.step(dt) }
             else if want != 1.0 { let mut s = Spring::new(1.0, 3.4, 0.5); s.target = want; moving |= s.step(dt); self.size.insert(h.clone(), s); }
         }
@@ -133,30 +141,40 @@ impl Bar {
         let hop = self.hop.as_ref().map(|(id, at)| (id.clone(), at.elapsed().as_secs_f32() / 0.5));
         if hop.as_ref().is_some_and(|h| h.1 >= 1.0) || !st.look.motion { self.hop = None } else if hop.is_some() { moving = true }
 
+        // the light slides to whichever launch button is pointed at, or open
+        let lit = |h: &Option<Hit>| h.as_ref().and_then(|h| launch.iter().position(|l| l == h));
+        let at = lit(&self.hover).or(lit(&self.open));
+        if let Some(i) = at { let x = i as f32 * LAUNCH; if self.bead.1.pos < 0.05 || !st.look.motion { self.bead.0.snap(x) } self.bead.0.target = x }
+        self.bead.1.target = at.is_some() as u8 as f32;
+        if !st.look.motion { let a = self.bead.1.target; self.bead.1.snap(a) }
+        moving |= self.bead.0.step(dt) & !self.bead.0.land() | self.bead.1.step(dt);
+        let bead = (self.bead.0.pos, self.bead.1.pos.clamp(0.0, 1.0));
+
         let shapes: Vec<Shape> = pills.iter().map(|p| Shape::new(p.1, rad, 1.0)).collect();
         self.glass.panes(g, &shapes)?;
         let (hits, hover, open, size, focus, press) = (&self.hits, &self.hover, &self.open, &self.size, self.focus, &self.press);
-        let colors = rings(p.choice(Choice::Rings));
         let (gw, ink, dim) = (self.glass.w, t.ink, t.dim);
         self.glass.draw(g, |d| {
             for s in &shapes { d.shadow(*s, 5.0, 0.16); d.skin(*s, t) }
+            if bead.1 > 0.01 && let Some((_, r)) = pills.iter().find(|p| p.0 == Part::Launch) { drop_of_light(d, t, Rect::new(r.x + ENDS + bead.0, TOP + 3.0, LAUNCH, H - 6.0), rad - 3.0, bead.1) }
             for (n, (r, h)) in hits.iter().enumerate() {
                 let (mx, my) = r.mid();
                 let lit = hover.as_ref() == Some(h) || open.as_ref() == Some(h);
-                if lit && !matches!(h, Hit::App(_) | Hit::Start | Hit::Desktop) { if r.w == H { d.fill(*r, rad, t.hover) } else { d.fill(Rect::new(r.x, r.y + 3.0, r.w, r.h - 6.0), (rad - 3.0).max(4.0), t.hover) } }
+                if lit && !matches!(h, Hit::App(_) | Hit::Start | Hit::Search | Hit::TaskView | Hit::Desktop) { if r.w == H { d.fill(*r, rad, t.hover) } else { d.fill(Rect::new(r.x, r.y + 3.0, r.w, r.h - 6.0), (rad - 3.0).max(4.0), t.hover) } }
                 let k = size.get(h).map_or(1.0, |s| s.pos);
                 let boxed = |s: f32| Rect::new(mx - s / 2.0, my - s / 2.0, s, s);
                 match h {
-                    Hit::Start => d.group((mx, my + 7.0), (k, k), (0.0, 0.0), 1.0, || {
-                        let b = d.gradient((mx - 10.0, my - 10.0), (mx + 10.0, my + 10.0), &[(0.0, Color(111, 211, 255, 1.0)), (1.0, Color(10, 132, 224, 1.0))]);
-                        for (x, y) in [(-9.6, -9.6), (0.6, -9.6), (-9.6, 0.6), (0.6, 0.6)] { d.fill_with(Rect::new(mx + x, my + y, 9.0, 9.0), 1.4, &b) }
-                    }),
-                    Hit::Search => {
-                        if r.w > 100.0 { d.icon("\u{E721}", Rect::new(r.x + 14.0, r.y, 20.0, r.h), 15.0, dim); d.text("Search", Rect::new(r.x + 43.0, r.y, r.w - 50.0, r.h), 13.0, false, dim, Align::Left) }
-                        else { d.icon("\u{E721}", *r, 15.0, dim) }
+                    Hit::Start | Hit::Search | Hit::TaskView => d.group((mx, my), (k, k), (0.0, 0.0), 1.0, || launch_icon(d, h, mx - 12.0, my - 12.0)),
+                    Hit::App(id) if id == EXPLORER && st.files_apart() => {
+                        d.group((mx, my), (k, k), (0.0, 0.0), 1.0, || launch_icon(d, h, mx - 12.0, my - 12.0));
+                        let g = &st.files;
+                        if st.is_front(g) { d.fill(Rect::new(mx - 8.0, r.y + r.h - 5.0, 16.0, 3.0), 1.5, t.accent) }
+                        else if !g.wins.is_empty() { d.fill(Rect::new(mx - 2.0, r.y + r.h - 5.0, 4.0, 3.0), 1.5, dim) }
                     }
-                    Hit::TaskView => d.icon("\u{E7C4}", *r, 16.0, ink),
-                    Hit::Bell => d.icon("\u{EA8F}", *r, 16.0, ink),
+                    Hit::Bell => {
+                        d.icon("\u{EA8F}", *r, 16.0, ink);
+                        if st.unread > 0 { d.dot(mx + 7.0, my - 7.0, 3.5, t.accent) }
+                    }
                     Hit::More => d.icon("\u{E712}", *r, 16.0, ink),
                     Hit::Hidden => d.icon("\u{E70E}", *r, 12.0, ink),
                     Hit::Desktop => if lit { d.fill(Rect::new(gw - 5.0, 12.0, 1.5, 24.0), 0.7, dim) },
@@ -176,16 +194,9 @@ impl Bar {
                         if st.is_front(a) { d.fill(Rect::new(mx - 8.0, r.y + r.h - 5.0, 16.0, 3.0), 1.5, t.accent) }
                         else if !a.wins.is_empty() { d.fill(Rect::new(mx - 2.0, r.y + r.h - 5.0, 4.0, 3.0), 1.5, dim) }
                     }
-                    Hit::Pc => draw_rings(d, t, mx, my, &[(15.5, Some(st.load.cpu), colors[0], 1.0), (11.6, Some(st.load.mem()), colors[1], 1.0), (7.7, Some(st.load.disk()), colors[2], 1.0)]),
-                    Hit::Tide => {
-                        let p = st.provider();
-                        let rd = st.tide[p as usize];
-                        let one = |l| match shown(l, rd.map_or(0, |r| r.read_at), now()) { Shown::Fresh(v) => (Some(v), 1.0), Shown::Stale(v) => (Some(v), 0.5), Shown::Unknown => (None, 1.0) };
-                        let (a, b) = (one(rd.and_then(|r| r.short)), one(rd.and_then(|r| r.week)));
-                        draw_rings(d, t, mx, my, &[(15.8, a.0, colors[3], a.1), (12.2, b.0, colors[4], b.1)]);
-                        provider_icon(d, st, p, boxed(16.0));
-                    }
+                    Hit::Dash => gauges::small(d, st, *r, pc, tide, l.bars),
                     Hit::Weather => {
+                        if r.w <= H { d.icon("\u{E80A}", *r, 15.0, ink); continue }
                         d.icon(weather_glyph(st.shell.weather.as_deref().unwrap_or("")), Rect::new(r.x + PAD + 8.0, r.y, 16.0, r.h), 16.0, ink);
                         d.text(temp.as_deref().unwrap_or(""), Rect::new(r.x + PAD + 32.0, r.y, r.w, r.h), 13.0, false, ink, Align::Left);
                     }
@@ -214,9 +225,9 @@ impl Bar {
         match e.msg {
             WM_MOUSEMOVE => {
                 if let Some(p) = &mut self.press {
-                    if (x - p.x).abs() > 8.0 && matches!(p.hit, Hit::App(_)) { p.moved = true; self.dirty = true }
+                    if (x - p.x).abs() > 8.0 && matches!(&p.hit, Hit::App(a) if st.groups.iter().any(|g| g.id == *a)) { p.moved = true; self.dirty = true }
                     if p.moved && let Hit::App(id) = &p.hit {
-                        let first = self.hits.iter().find(|h| matches!(h.1, Hit::App(_)))?.0.x;
+                        let first = self.hits.iter().find(|h| matches!(&h.1, Hit::App(a) if st.groups.iter().any(|g| g.id == *a)))?.0.x;
                         let to = (((x - first) / self.pitch).floor().max(0.0) as usize).min(st.groups.len().saturating_sub(1));
                         if st.groups.iter().position(|g| g.id == *id) != Some(to) { return Some(Act::Move(id.clone(), to)) }
                         return None;
@@ -232,7 +243,7 @@ impl Bar {
                 self.dirty = true;
                 if e.msg == WM_LBUTTONDBLCLK && let Some(Hit::Tray(k)) = &h { return Some(Act::Tray(*k, Click::Double)) }
                 // panels answer the press itself; waiting for the release feels slow
-                if let Some(h @ (Hit::Start | Hit::Search | Hit::Pc | Hit::Tide)) = &h { return self.click(h, How::Click) }
+                if let Some(h @ (Hit::Start | Hit::Search | Hit::Dash | Hit::Bell | Hit::Clock | Hit::Weather)) = &h { return self.click(h, How::Click) }
                 self.press = h.map(|hit| Press { hit, x, moved: false });
                 if self.press.is_some() { unsafe { SetCapture(self.glass.hwnd); } } else { return Some(Act::CloseMenu) }
                 None
@@ -276,14 +287,13 @@ impl Bar {
             Hit::TaskView => Act::Panel(Panel::TaskView),
             Hit::App(id) => Act::App(id.clone(), how),
             Hit::More => Act::MoreApps,
-            Hit::Pc => Act::Bubble(bubble::Kind::Pc),
-            Hit::Tide => Act::Bubble(bubble::Kind::Tide),
-            Hit::Weather => Act::Panel(Panel::Widgets),
+            Hit::Dash => Act::Bubble(bubble::Kind::Gauges, h.clone()),
+            Hit::Weather => Act::Bubble(bubble::Kind::Widgets, h.clone()),
             Hit::Hidden => Act::HiddenIcons,
             Hit::Tray(k) => Act::Tray(*k, Click::Left),
             Hit::Language => Act::Panel(Panel::Input),
             Hit::Status => Act::Panel(Panel::Quick),
-            Hit::Clock | Hit::Bell => Act::Panel(Panel::Calendar),
+            Hit::Clock | Hit::Bell => Act::Bubble(bubble::Kind::Notes, h.clone()),
             Hit::Desktop => Act::Panel(Panel::Desktop),
         })
     }
@@ -296,12 +306,11 @@ impl Bar {
             Hit::TaskView => "Task View".into(),
             Hit::App(id) => st.group(id).map(|g| match g.wins.as_slice() { [] => g.name.clone(), [w] => w.title.clone(), w => format!("{}, {} windows", g.name, w.len()) }).unwrap_or_default(),
             Hit::More => "More apps".into(),
-            Hit::Pc => format!("CPU {:.0}%   RAM {:.0}%   C: {:.0}%", st.load.cpu, st.load.mem(), st.load.disk()),
-            Hit::Tide => {
+            Hit::Dash => {
                 let p = st.provider();
                 let r = st.tide[p as usize];
                 let at = r.map_or(0, |r| r.read_at);
-                format!("Tide: {}   {}   {}", p.name(), pct("5-hour", r.and_then(|r| r.short), at), pct("Weekly", r.and_then(|r| r.week), at))
+                format!("CPU {:.0}%   RAM {:.0}%   C: {:.0}%\n{}   {}   {}", st.load.cpu, st.load.mem(), st.load.disk(), p.name(), pct("5-hour", r.and_then(|r| r.short), at), pct("Weekly", r.and_then(|r| r.week), at))
             }
             Hit::Weather => st.shell.weather.clone().filter(|w| !w.is_empty()).unwrap_or_else(|| "Widgets".into()),
             Hit::Hidden => "Hidden icons".into(),
@@ -319,12 +328,50 @@ impl Bar {
     }
 }
 
-fn draw_rings(d: &Pen, t: &Theme, x: f32, y: f32, r: &[(f32, Option<f32>, [Color; 2], f32)]) {
-    for (radius, v, c, a) in r {
-        d.circle(x, y, *radius, 2.6, t.line);
-        if let Some(v) = v { d.arc(x, y, *radius, 2.6, (v / 100.0).clamp(0.0, 1.0), level_color(*c, *v, t).fade(*a)) }
+/// The light behind a launch button.
+fn drop_of_light(d: &Pen, t: &Theme, r: Rect, round: f32, a: f32) {
+    let w = |k: f32| Color(255, 255, 255, k * a);
+    d.fill(r, round, if t.dark { w(0.12) } else { Color(10, 20, 35, 0.07 * a) });
+    let top = if t.dark { 0.26 } else { 0.9 };
+    d.fill_with(r.grow(-1.0), round - 1.0, &d.gradient((0.0, r.y), (0.0, r.y + r.h), &[(0.0, w(top)), (0.5, w(0.0)), (0.82, w(0.0)), (1.0, w(top * 0.6))]));
+    let rim = if t.dark { w(0.24) } else { Color(10, 20, 35, 0.13 * a) };
+    d.line(r.grow(-0.5), round, 1.0, &d.gradient((r.x, r.y), (r.x, r.y + 1.0), &[(0.0, rim), (1.0, rim)]));
+}
+
+/// Our own icons for the launch buttons, 24 units square.
+fn launch_icon(d: &Pen, h: &Hit, x: f32, y: f32) {
+    let c = |r, g, b| Color(r, g, b, 1.0);
+    let at = |a: f32, b: f32, w: f32, h: f32| Rect::new(x + a, y + b, w, h);
+    let run = |r: Rect, a: Color, b: Color, k: f32| d.gradient((r.x, r.y), (r.x + r.w, r.y + r.h), &[(0.0, a.fade(k)), (1.0, b.fade(k))]);
+    match h {
+        Hit::Start => {
+            // one run of colour across all four panes
+            for (a, b, k) in [(2.0, 2.0, 1.0), (12.7, 2.0, 0.82), (2.0, 12.7, 0.82), (12.7, 12.7, 0.62)] { d.fill_with(at(a, b, 9.3, 9.3), 2.6, &run(at(2.0, 2.0, 20.0, 20.0), c(127, 220, 255), c(10, 132, 224), k)) }
+        }
+        Hit::Search => {
+            let ring = at(3.3, 3.3, 14.2, 14.2);
+            d.stroke((x + 16.0, y + 16.0), (x + 21.2, y + 21.2), 3.4, c(23, 163, 184));
+            d.fill_with(ring, 7.1, &run(ring, c(143, 245, 228), c(23, 163, 184), 0.26));
+            d.line(ring, 7.1, 2.6, &run(ring, c(143, 245, 228), c(23, 163, 184), 1.0));
+            d.sweep(x + 10.6, y + 10.6, 4.1, 1.5, 194.0, 62.0, Color(255, 255, 255, 0.85));
+        }
+        Hit::TaskView => {
+            let (back, front) = (at(7.4, 2.2, 14.6, 12.6), at(2.0, 7.4, 15.8, 13.6));
+            d.fill_with(back, 3.2, &run(back, c(217, 198, 255), c(125, 91, 234), 0.55));
+            d.fill_with(front, 3.4, &run(front, c(217, 198, 255), c(125, 91, 234), 1.0));
+            d.fill(at(4.8, 10.2, 10.2, 2.0), 1.0, Color(255, 255, 255, 0.8));
+        }
+        _ => {
+            let back = Color(240, 160, 32, 0.92);
+            d.fill(at(2.0, 3.8, 9.8, 7.0), 2.6, back);
+            d.fill(at(2.0, 6.1, 20.0, 7.0), 2.6, back);
+            let front = at(2.0, 8.6, 20.0, 12.2);
+            d.fill_with(front, 3.0, &d.gradient((0.0, front.y), (0.0, front.y + front.h), &[(0.0, c(255, 224, 138)), (1.0, c(245, 166, 35))]));
+            d.fill(at(8.4, 16.4, 7.2, 2.0), 1.0, Color(255, 255, 255, 0.75));
+        }
     }
 }
+
 pub fn provider_icon(d: &Pen, st: &State, p: crate::core::tide::Provider, r: Rect) {
     match st.provider_app(p).and_then(|a| st.images.get(&a.id, "", 0)) {
         Some(b) => d.image(&b, r, 1.0),

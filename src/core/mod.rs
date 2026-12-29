@@ -2,6 +2,7 @@
 pub mod anim;
 pub mod edit;
 pub mod layout;
+pub mod month;
 pub mod prefs;
 pub mod search;
 pub mod tide;

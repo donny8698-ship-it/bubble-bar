@@ -9,7 +9,7 @@ pub enum Choice { Theme, Tint, Rings, Place, Feel }
 pub enum Level { Strength, Round, Gap, Icon }
 /// On or off.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum Switch { Search, Tasks, Pc, Tide, Weather, Date, Bell, Grow, Keys }
+pub enum Switch { Search, Tasks, Pc, Tide, Weather, Date, Bell, Grow, Keys, Files, Notes }
 
 /// Name in the file, the options, the usual one.
 const CHOICES: [(&str, &[&str], u8); 5] = [
@@ -21,12 +21,12 @@ const CHOICES: [(&str, &[&str], u8); 5] = [
 ];
 /// Name in the file, lowest, highest, usual.
 const LEVELS: [(&str, f32, f32, f32); 4] = [("strength", 0.0, 1.0, 0.5), ("round", 6.0, 20.0, 20.0), ("gap", 2.0, 24.0, 10.0), ("icon", 20.0, 32.0, 28.0)];
-const SWITCHES: [&str; 9] = ["search", "task_view", "pc", "tide", "weather", "date", "bell", "grow", "windows_key"];
+const SWITCHES: [&str; 11] = ["search", "task_view", "pc", "tide", "weather", "date", "bell", "grow", "windows_key", "file_explorer", "notifications"];
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Prefs { choices: [u8; 5], levels: [f32; 4], on: [bool; 9] }
+pub struct Prefs { choices: [u8; 5], levels: [f32; 4], on: [bool; 11] }
 impl Default for Prefs {
-    fn default() -> Self { Self { choices: CHOICES.map(|c| c.2), levels: LEVELS.map(|l| l.3), on: [true; 9] } }
+    fn default() -> Self { Self { choices: CHOICES.map(|c| c.2), levels: LEVELS.map(|l| l.3), on: [true; 11] } }
 }
 
 impl Prefs {

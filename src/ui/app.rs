@@ -1,7 +1,7 @@
 //! Runs everything: collects news from the background threads, handles events one at a time,
 //! and draws only what has changed.
-use super::{bar::{Bar, Hit}, bubble::{Bubble, Kind}, custom::Custom, menu::*, preview::*, start::Start, state::*, *};
-use crate::{core::{prefs::Switch, tide::{Provider, Reading}}, win::{apps::{self, App as Program}, keys, meters::{self, Meter}, shell, status::{self, Screen}, taskbar, tidefiles, tray, util::*, watch, windows as wins}};
+use super::{bar::{Bar, Hit}, bubble::{Bubble, Kind}, cards::Cards, custom::Custom, menu::*, preview::*, start::Start, state::*, *};
+use crate::{core::{prefs::Switch, tide::{Provider, Reading}}, win::{apps::{self, App as Program}, keys, media, meters::{self, Meter}, notes::{self, Press}, shell, status::{self, Screen}, taskbar, tidefiles, tray, util::*, watch, windows as wins}};
 use std::{sync::atomic::Ordering::Relaxed, sync::mpsc::{Receiver, Sender, channel}, time::{Duration, Instant}};
 use windows::Win32::{Graphics::DirectComposition::DCompositionWaitForCompositorClock, System::{Com::*, Threading::*}};
 
@@ -26,6 +26,7 @@ struct App {
     bars: Vec<Bar>,
     start: Start,
     bubble: Option<Bubble>,
+    cards: Cards,
     custom: Option<Custom>,
     menu: Option<Menu>,
     preview: Option<Preview>,
@@ -39,6 +40,13 @@ struct App {
     tray: Receiver<Vec<tray::Icon>>,
     shell: Receiver<shell::Read>,
     ask: Sender<shell::Ask>,
+    /// The notification reader, while notifications are ours to show.
+    notes: Option<(Sender<notes::Ask>, Receiver<notes::News>)>,
+    /// When the list was last looked at.
+    looked: i64,
+    unseen: bool,
+    media: (Sender<media::Ask>, Receiver<media::News>),
+    watching: bool,
     keys: Receiver<keys::Key>,
     news: Receiver<News>,
     tell: Sender<News>,
@@ -59,6 +67,9 @@ struct App {
     /// Tray icons set to always show, and when that was read.
     shown: (Option<Instant>, Vec<String>),
     spent: [Duration; 3],
+    /// What the last frame spent its time on, for timed test runs.
+    parts: String,
+    places: String,
 }
 
 pub fn run(opt: Options) -> Result<()> {
@@ -84,15 +95,18 @@ pub fn run(opt: Options) -> Result<()> {
     if screens.is_empty() { return Err(Error::new(E_FAIL, "no screen was found")) }
     let bars = screens.iter().map(|s| Bar::new(&st, *s, lift)).collect::<Result<Vec<_>>>()?;
     let start = Start::new(&st, screens[0], lift)?;
+    let cards = Cards::new(&st, screens[0], lift)?;
+    let (tm, media_rx) = channel();
     if !opt.beside {
         tray::start(tt, wake);
         keys::start(tk, wake);
     }
     let mut a = App {
-        opt, st, bars, start, bubble: None, custom: None, menu: None, preview: None, tip: None, meter, volume: Default::default(), rested: None, left: None, last_popup: None,
-        windows, tray: tray_rx, shell: shell_rx, ask, keys: keys_rx, news, tell, wake, second: Instant::now(), apps_due: None, apps_read: Instant::now(), top_due: None, wants: None, rebuild: false, quit: false, frames: 0, slow: vec![], gaps: vec![], turns: 0, shown: (None, vec![]), spent: [Duration::ZERO; 3],
+        opt, st, bars, start, bubble: None, cards, custom: None, menu: None, preview: None, tip: None, meter, volume: Default::default(), rested: None, left: None, last_popup: None,
+        windows, tray: tray_rx, shell: shell_rx, ask, notes: None, looked: now(), unseen: false, media: (media::start(tm, wake), media_rx), watching: false, keys: keys_rx, news, tell, wake, second: Instant::now(), apps_due: None, apps_read: Instant::now(), top_due: None, wants: None, rebuild: false, quit: false, frames: 0, slow: vec![], gaps: vec![], turns: 0, shown: (None, vec![]), spent: [Duration::ZERO; 3], parts: String::new(), places: String::new(),
     };
     keys::MENU.store(a.st.prefs.on(Switch::Keys), Relaxed);
+    a.set_notes();
     a.tick();
     a.draw(0.0)?;
     if !a.opt.beside { taskbar::hide(); }
@@ -172,7 +186,9 @@ impl App {
             if self.opt.seconds.is_some_and(|s| began.elapsed().as_secs() >= s) { break }
             if moving {
                 self.frames += 1;
-                self.slow.push(last.elapsed().as_secs_f32() * 1000.0);
+                let ms = last.elapsed().as_secs_f32() * 1000.0;
+                if self.opt.seconds.is_some() && ms > 12.0 { println!("slow frame {ms:.1} ms at {:.1} s: {}", began.elapsed().as_secs_f32(), self.parts) }
+                self.slow.push(ms);
                 next_frame();
                 if let Some(t) = shown.replace(Instant::now()) { self.gaps.push(t.elapsed().as_secs_f32() * 1000.0) }
             } else {
@@ -216,7 +232,28 @@ impl App {
         self.wants = Some((h, n + 1, Instant::now() + Duration::from_millis(80)));
     }
 
-    fn redraw(&mut self) { for b in &mut self.bars { b.dirty = true } }
+    fn redraw(&mut self) { for b in &mut self.bars { b.dirty = true } if let Some(b) = &mut self.bubble { b.touch() } }
+
+    /// Starts or stops showing notifications ourselves, as the settings page says.
+    fn set_notes(&mut self) {
+        let on = self.st.prefs.on(Switch::Notes);
+        if on == self.notes.is_some() { return }
+        self.notes = on.then(|| { let (t, r) = channel(); (notes::start(t, self.wake), r) });
+        if !on { (self.st.notes_ok, self.st.unread) = (None, 0); self.st.notes.clear(); self.cards.clear() }
+        self.unseen_popup();
+    }
+    /// Windows' own pop-up is out of sight only while ours is known to work.
+    fn unseen_popup(&mut self) {
+        let hide = !self.opt.beside && self.st.notes_ok == Some(true) && self.notes.is_some() && notes::alive() && !notes::REVEAL.load(Relaxed);
+        if hide { taskbar::hide_popup() } else if self.unseen { taskbar::show_popup() }
+        self.unseen = hide;
+    }
+    fn tell_notes(&self, a: notes::Ask) { if let Some((n, _)) = &self.notes { let _ = n.send(a); } }
+    fn count_unread(&mut self) {
+        if self.bubble.as_ref().is_some_and(|b| b.kind == Kind::Notes && !b.ending()) { self.looked = now() }
+        let n = self.st.notes.iter().filter(|n| n.at > self.looked).count();
+        if n != self.st.unread { self.st.unread = n; self.redraw() }
+    }
 
     fn collect(&mut self) {
         let mut bars = false;
@@ -228,6 +265,7 @@ impl App {
                     if self.wants.is_none() && !self.ours_in_front() { self.close() }
                     self.st.set_front(h); self.language(); bars = true }
                 watch::Seen::Flash(h) => bars |= self.st.flash(h),
+                watch::Seen::Toast => self.tell_notes(notes::Ask::Look),
             }
             if self.preview.as_ref().is_some_and(|p| !p.current(&self.st)) { self.preview = None }
         }
@@ -239,6 +277,22 @@ impl App {
             bars |= self.st.set_tray(t, |i| on.iter().any(|p| !i.exe.is_empty() && *p == i.exe.to_lowercase()));
             if let Some(m) = &mut self.menu { m.dirty = true } }
         while let Ok(r) = self.shell.try_recv() { self.st.set_pins(&r.pins); self.st.shell = r; bars = true }
+        while let Some(Ok(n)) = self.notes.as_ref().map(|n| n.1.try_recv()) {
+            match n {
+                notes::News::Allowed(a) => { self.st.notes_ok = Some(a); self.unseen_popup() }
+                notes::News::List(v) => { self.st.notes = v; self.count_unread(); self.fit_bubble() }
+                notes::News::Cards(v) => {
+                    // the open list shows it already
+                    let v = if self.bubble.as_ref().is_some_and(|b| b.kind == Kind::Notes && !b.ending()) { vec![] } else { v };
+                    let _ = self.cards.set(&self.st, v);
+                }
+            }
+        }
+        while let Ok((p, art)) = self.media.1.try_recv() {
+            self.st.media = p;
+            if let Some(a) = art { self.st.art = a.and_then(|i| self.st.g.bitmap(i.w, i.h, &i.px).ok()) }
+            self.fit_bubble();
+        }
         while let Ok(n) = self.news.try_recv() {
             bars = true;
             match n {
@@ -248,11 +302,11 @@ impl App {
                 News::Net(n) => self.st.net = n,
             }
         }
-        if self.st.new_icons() { bars = true; self.start.dirty = true; if let Some(m) = &mut self.menu { m.dirty = true } if let Some(p) = &mut self.preview { p.dirty = true } }
+        if self.st.new_icons() { bars = true; self.cards.touch(); self.start.dirty = true; if let Some(m) = &mut self.menu { m.dirty = true } if let Some(p) = &mut self.preview { p.dirty = true } }
         while let Ok(k) = self.keys.try_recv() { self.shortcut(k) }
         if bars { self.redraw() }
     }
-    fn fit_bubble(&mut self) { let l = self.lift(); if let Some(b) = &mut self.bubble && !b.ending() { let _ = b.fit(&self.st, l); } }
+    fn fit_bubble(&mut self) { let l = self.lift(); if let Some(b) = &mut self.bubble && !b.ending() { let _ = b.fit(&self.st, l); b.settle(&self.st) } }
     fn language(&mut self) { let l = status::language(); if l != self.st.language { self.st.language = l; self.redraw() } }
 
     /// Once a second: clock, meters, and a check that everything is still in place.
@@ -269,16 +323,25 @@ impl App {
             let l = self.meter.read();
             // redraw only for a change that can be seen
             let see = |l: &meters::Load| (l.cpu.round() as i32, l.mem().round() as i32, l.disk().round() as i32);
-            // the rings are on the main screen only
-            if see(&l) != see(&self.st.load) { for b in self.bars.iter_mut().filter(|b| b.screen.main) { b.dirty = true } }
+            // the gauges are on the main screen only
+            let new = see(&l) != see(&self.st.load);
             self.st.load = l;
+            if new { for b in self.bars.iter_mut().filter(|b| b.screen.main) { b.dirty = true } if let Some(b) = &mut self.bubble { b.touch() } }
         }
-        if self.bubble.as_ref().is_some_and(|b| b.kind == Kind::Pc && !b.ending()) && self.top_due.is_none_or(|t| t.elapsed().as_secs() >= 4) { self.find_top() }
+        if self.bubble.as_ref().is_some_and(|b| b.kind == Kind::Gauges && !b.ending()) && self.top_due.is_none_or(|t| t.elapsed().as_secs() >= 4) { self.find_top() }
         if self.apps_due.is_some_and(|t| t <= Instant::now()) { self.apps_due = None; find_apps(self.tell.clone(), self.wake) }
         let l = status::look();
         if self.st.set_look(l) { self.redraw(); self.start.dirty = true; if let Some(c) = &mut self.custom { c.dirty = true } }
         if !self.opt.beside && !taskbar::bars().is_empty() && !taskbar::all_hidden() { taskbar::hide(); }
+        if self.opt.seconds.is_some() { self.say_places() }
+        self.unseen_popup();
         self.make_room();
+    }
+    /// Where the main bar's buttons are on the screen, for the test script to click.
+    fn say_places(&mut self) {
+        let Some(b) = self.bars.first() else { return };
+        let s = b.spots().iter().map(|(r, h)| format!("{}={}", format!("{h:?}").split('(').next().unwrap_or(""), b.screen.all.left + (r.mid().0 * b.screen.scale) as i32)).collect::<Vec<_>>().join(" ");
+        if s != self.places { println!("places {s}"); self.places = s }
     }
     /// Steps out of the way of full-screen games and videos, on their screen only.
     fn make_room(&mut self) {
@@ -323,6 +386,8 @@ impl App {
         if screens.is_empty() { return Ok(()) }
         self.bars = screens.iter().map(|s| Bar::new(&self.st, *s, lift)).collect::<Result<_>>()?;
         self.start = Start::new(&self.st, screens[0], lift)?;
+        self.cards = Cards::new(&self.st, screens[0], lift)?;
+        self.watching = false;
         for b in &mut self.bars { b.draw(&self.st, 0.0)?; b.glass.show(true) }
         if !self.opt.beside { taskbar::hide(); }
         Ok(())
@@ -331,20 +396,32 @@ impl App {
     fn draw(&mut self, dt: f32) -> Result<bool> {
         let mut moving = false;
         let calm = !self.st.look.motion;
-        let bubble = self.bubble.as_ref().filter(|b| !b.ending()).map(|b| b.kind);
+        let bubble = self.bubble.as_ref().filter(|b| !b.ending()).map(|b| (b.from.clone(), b.screen(), b.kind));
+        let watch = bubble.as_ref().is_some_and(|b| b.2 == Kind::Widgets);
+        if watch != self.watching { self.watching = watch; let _ = self.media.0.send(media::Ask::Watch(watch)); }
         let start = self.start.open;
         let hidden = self.menu.as_ref().is_some_and(|m| matches!(m.body, Body::Icons));
+        let (timed, t0) = (self.opt.seconds.is_some(), Instant::now());
+        let mut parts = String::new();
+        let mut lap = |n: &str| if timed { parts.push_str(&format!("{n} until {:.1}  ", t0.elapsed().as_secs_f32() * 1000.0)) };
         for b in &mut self.bars {
-            let open = if start && b.screen == self.start.screen() { Some(Hit::Start) } else if b.screen.main { bubble.map(|k| if k == Kind::Pc { Hit::Pc } else { Hit::Tide }).or(hidden.then_some(Hit::Hidden)) } else { None };
+            let open = if start && b.screen == self.start.screen() { Some(Hit::Start) } else if let Some(x) = bubble.as_ref().filter(|x| x.1 == b.screen) { Some(x.0.clone()) } else { (hidden && b.screen.main).then_some(Hit::Hidden) };
             if open != b.open { b.open = open; b.dirty = true }
             if b.dirty && !b.away { let m = b.draw(&self.st, dt)?; b.dirty = m; moving |= m }
         }
+        lap("bars");
         if self.start.dirty || (self.start.open && self.start.next_blink() >= 520) { let m = self.start.draw(&self.st, dt)?; self.start.dirty = m; moving |= m }
+        lap("start");
         if self.bubble.as_ref().is_some_and(|b| b.over(calm)) { self.bubble = None }
-        if let Some(b) = &mut self.bubble && (!calm || b.dirty) { moving |= b.draw(&self.st)?; }
+        if let Some(b) = &mut self.bubble && b.dirty { moving |= b.draw(&self.st, dt)?; }
+        lap("bubble");
+        if self.cards.dirty { moving |= self.cards.draw(&self.st)? }
+        lap("cards");
         if let Some(c) = &mut self.custom && c.dirty { moving |= c.draw(&self.st, dt)? }
         if let Some(b) = &mut self.menu && b.dirty { let m = b.draw(&self.st)?; b.dirty = m; moving |= m }
         if let Some(b) = &mut self.preview && b.dirty { let m = b.draw(&self.st)?; b.dirty = m; moving |= m }
+        lap("the rest");
+        self.parts = parts;
         Ok(moving)
     }
 
@@ -382,6 +459,7 @@ impl App {
             if let Some(a) = b.event(&e, &self.st) { self.act(a, None) }
             return;
         }
+        if e.hwnd == self.cards.id() { if let Some(a) = self.cards.event(&e) { self.act(a, None) } return }
         if self.menu.as_ref().is_some_and(|m| m.id() == e.hwnd) {
             if e.msg == WM_CLOSE || e.msg == WM_ACTIVATE && e.w & 0xffff == 0 {
                 let child = self.menu.take().is_some_and(|m| m.child);
@@ -495,16 +573,22 @@ impl App {
                 self.give_keys(self.start.glass.hwnd);
                 self.clocked("start, with keyboard", began);
             }
-            Act::Bubble(k) => {
+            // Windows' own list, when notifications are left to it
+            Act::Bubble(Kind::Notes, _) if self.notes.is_none() => self.act(Act::Panel(shell::Panel::Calendar), Some(here)),
+            Act::Bubble(k, from) => {
                 let was = self.bubble.as_ref().is_some_and(|b| b.kind == k && !b.ending());
                 self.close();
                 if was { return }
-                if k == Kind::Pc { self.find_top() }
-                let (s, x) = (self.bars[here].screen, self.bars[here].anchor(if k == Kind::Pc { &Hit::Pc } else { &Hit::Tide }));
+                match k {
+                    Kind::Gauges => self.find_top(),
+                    Kind::Notes => { self.tell_notes(notes::Ask::List); self.cards.clear(); self.looked = now(); self.st.unread = 0; self.redraw() }
+                    Kind::Widgets => {}
+                }
+                let (s, x) = (self.bars[here].screen, self.bars[here].anchor(&from));
                 let lift = self.lift();
                 let began = Instant::now();
-                if let Ok(mut b) = Bubble::new(&self.st, s, k, x, lift) {
-                    let _ = b.draw(&self.st);
+                if let Ok(mut b) = Bubble::new(&self.st, s, k, from, x, lift) {
+                    let _ = b.draw(&self.st, 0.0);
                     b.glass.show(true);
                     self.clocked("bubble", began);
                     let h = b.glass.hwnd;
@@ -512,6 +596,22 @@ impl App {
                     self.give_keys(h);
                     self.clocked("bubble, with keyboard", began);
                 }
+            }
+            Act::Month(n) => if let Some(b) = &mut self.bubble { b.month = if n == 0 { 0 } else { (b.month + n).clamp(-1200, 1200) }; b.touch() },
+            Act::Media(d) => { let _ = self.media.0.send(media::Ask::Do(d)); }
+            Act::Dismiss(id) => { self.st.notes.retain(|n| n.id != id); self.fit_bubble(); self.tell_notes(notes::Ask::Remove(id)) }
+            Act::ClearNotes => { self.st.notes.clear(); self.fit_bubble(); self.tell_notes(notes::Ask::Clear) }
+            Act::OpenNote(id) => {
+                let Some(n) = self.st.notes.iter().find(|n| n.id == id).cloned() else { return };
+                self.close();
+                if !n.icon.is_empty() { apps::open(&n.icon, apps::How::Normal) }
+                self.tell_notes(notes::Ask::Remove(id));
+            }
+            Act::Card(key, p) => {
+                let Some((c, over)) = self.cards.app_of(&key).map(|(c, o)| (c.clone(), o)) else { return };
+                if !over { self.tell_notes(notes::Ask::Press(key.clone(), p)) }
+                else if p == Press::Open && !c.icon.is_empty() { apps::open(&c.icon, apps::How::Normal) }
+                self.cards.drop(&key);
             }
             Act::Pick(p) => { self.st.choose(Some(p)); self.fit_bubble(); self.redraw() }
             Act::Panel(p) => { self.close(); let s = self.bars[here].screen; let _ = self.ask.send(shell::Ask::Open(p, s.all.left + 4, s.main)); }
@@ -529,7 +629,7 @@ impl App {
                 self.open_menu(Body::Icons, s, p, false);
             }
             Act::MoreApps => {
-                let seen = self.bars[here].spots().iter().filter(|s| matches!(s.1, Hit::App(_))).count();
+                let seen = self.bars[here].spots().iter().filter(|s| matches!(&s.1, Hit::App(a) if self.st.groups.iter().any(|g| g.id == *a))).count();
                 let v = self.st.groups.iter().skip(seen).map(|g| Item::Do { text: g.name.clone(), pic: Pic::App(g.id.clone(), g.exe.clone(), g.wins.first().map_or(0, |w| w.hwnd)), act: Act::App(g.id.clone(), How::Click) }).collect();
                 let (s, p) = self.above_bar(here, self.bars[here].anchor(&Hit::More));
                 self.open_menu(Body::List(v), s, p, false);
@@ -593,6 +693,7 @@ impl App {
             Act::CloseCustom => self.custom = None,
             Act::Prefs(p, keep) => {
                 self.st.set_prefs(p);
+                self.set_notes();
                 keys::MENU.store(p.on(Switch::Keys), Relaxed);
                 if keep { self.st.save() }
                 self.redraw();
@@ -636,7 +737,7 @@ impl App {
         v.push(Item::new("Run as administrator", "\u{E7EF}", if from_start { Act::OpenAdmin(id.into()) } else { Act::App(id.into(), How::Admin) }));
         v.push(Item::Line);
         if from_start { v.push(if self.st.start_pins.iter().any(|p| p == id) { Item::new("Unpin from Start", "\u{E77A}", Act::StartUnpin(id.into())) } else { Item::new("Pin to Start", "\u{E718}", Act::StartPin(id.into())) }) }
-        v.push(if self.st.pins.iter().any(|p| p == id) { Item::new("Unpin from bar", "\u{E77A}", Act::Unpin(id.into())) } else { Item::new("Pin to bar", "\u{E718}", Act::Pin(id.into())) });
+        if !(id == EXPLORER && self.st.files_apart()) { v.push(if self.st.pins.iter().any(|p| p == id) { Item::new("Unpin from bar", "\u{E77A}", Act::Unpin(id.into())) } else { Item::new("Pin to bar", "\u{E718}", Act::Pin(id.into())) }) }
         if !from_start && let Some(g) = g && !g.wins.is_empty() { v.push(Item::new(if g.wins.len() == 1 { "Close window" } else { "Close all windows" }, "\u{E8BB}", Act::CloseApp(id.into()))) }
         v
     }

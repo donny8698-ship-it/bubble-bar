@@ -41,6 +41,19 @@ pub fn clock() -> (String, String, String) {
          text(|b| GetDateFormatEx(PCWSTR::null(), DATE_LONGDATE, None, PCWSTR::null(), b, PCWSTR::null())))
     }
 }
+/// Year, month and day.
+pub fn today() -> (i32, u32, u32) { let t = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() }; (t.wYear as i32, t.wMonth as u32, t.wDay as u32) }
+/// "December 2026" in the user's language.
+pub fn month_name(y: i32, m: u32) -> String {
+    let t = SYSTEMTIME { wYear: y as u16, wMonth: m as u16, wDay: 1, ..Default::default() };
+    text(|b| unsafe { GetDateFormatEx(PCWSTR::null(), DATE_YEARMONTH, Some(&t), PCWSTR::null(), b, PCWSTR::null()) })
+}
+/// The day the week starts on (Monday 0) and the short names of the days from there.
+pub fn week_days() -> (u32, [String; 7]) {
+    let get = |k: u32| text(|b| unsafe { GetLocaleInfoEx(PCWSTR::null(), k, b) });
+    let first = get(LOCALE_IFIRSTDAYOFWEEK).parse::<u32>().unwrap_or(0) % 7;
+    (first, std::array::from_fn(|i| get(LOCALE_SSHORTESTDAYNAME1 + (first + i as u32) % 7)))
+}
 /// A Unix time as local "5:20 PM", with the weekday when it is not today.
 pub fn when(unix: i64, now: i64) -> String {
     use windows::Win32::{Storage::FileSystem::FileTimeToLocalFileTime, System::Time::FileTimeToSystemTime};

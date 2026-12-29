@@ -2,8 +2,11 @@
 //! so nothing is ever drawn or changed half-way through something else.
 pub mod app;
 pub mod bar;
+pub mod board;
 pub mod bubble;
+pub mod cards;
 pub mod custom;
+pub mod gauges;
 pub mod menu;
 pub mod preview;
 pub mod start;
@@ -111,7 +114,7 @@ pub fn is_front(h: isize) -> bool { unsafe { GetForegroundWindow() == hwnd(h) } 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Act {
     Start, Search, Panel(crate::win::shell::Panel),
-    App(String, How), Bubble(bubble::Kind), Pick(crate::core::tide::Provider),
+    App(String, How), Bubble(bubble::Kind, bar::Hit), Pick(crate::core::tide::Provider),
     Tray(crate::win::tray::Key, crate::win::tray::Click),
     AppMenu(String, bool), BarMenu, MoreApps, HiddenIcons, PowerMenu,
     Open(String), OpenAdmin(String), RunBox, FindFiles(String),
@@ -119,6 +122,8 @@ pub enum Act {
     Window(isize), CloseWindow(isize), CloseApp(String),
     Power(Power), Volume(f32), Mute, CloseMenu, Quit,
     /// The settings page: open it, close it, a change (and whether to keep it), whose usage Tide shows.
+    /// Notifications: open the app, remove one or all, press something on a card. The calendar's month. Music.
+    OpenNote(u32), Dismiss(u32), ClearNotes, Card(Vec<i32>, crate::win::notes::Press), Month(i32), Media(crate::win::media::Do),
     Custom, CloseCustom, Prefs(crate::core::prefs::Prefs, bool), Source(Option<crate::core::tide::Provider>),
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
