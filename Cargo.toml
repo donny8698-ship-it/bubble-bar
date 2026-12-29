@@ -1,6 +1,6 @@
 [package]
 name = "bubble-bar"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2024"
 license = "MIT"
 description = "A glass taskbar, Windows 7 style Start menu and usage bubbles for Windows 11"
@@ -11,6 +11,9 @@ serde_json = "1"
 memchr = "2"
 windows-numerics = "0.101"
 windows-core = "0.101"
+
+[build-dependencies]
+winresource = "0.1"
 
 [profile.release]
 lto = true

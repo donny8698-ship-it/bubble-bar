@@ -12,7 +12,7 @@ fn main() -> std::process::ExitCode {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         // one at a time
         let _one = CreateMutexW(None, true, w!("Local\\BubbleBar"));
-        if GetLastError() == ERROR_ALREADY_EXISTS { return 0.into() }
+        if GetLastError() == ERROR_ALREADY_EXISTS { if a.is_empty() { bubble_bar::ui::show_running() } return 0.into() }
         if !opt.beside && !has("--unguarded") {
             let guard = std::env::current_exe().and_then(|me| std::process::Command::new(me.with_file_name("bubble-guard.exe")).arg(std::process::id().to_string()).args(&a).spawn());
             // never hide the Windows taskbar without someone to bring it back

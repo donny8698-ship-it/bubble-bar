@@ -49,9 +49,10 @@ fn find(p: Provider) -> Option<PathBuf> {
 fn settings(p: Provider) -> PathBuf { home().join(if p == Provider::Claude { ".claude\\settings.json" } else { ".gemini\\antigravity-cli\\settings.json" }) }
 fn marker() -> PathBuf { data_dir().join("tide").join("chatgpt.on") }
 
-fn status_line(p: Provider) -> Value {
-    let exe = std::env::current_exe().unwrap_or_default().with_file_name("bubble-tide.exe");
-    let path = plain_path(&exe.to_string_lossy());
+fn here() -> PathBuf { std::env::current_exe().unwrap_or_default().parent().map(PathBuf::from).unwrap_or_default() }
+/// `dir` is where Bubble Bar's programs are.
+fn status_line(p: Provider, dir: &Path) -> Value {
+    let path = plain_path(&dir.join("bubble-tide.exe").to_string_lossy());
     let quoted = |p: String| if p.contains(' ') { format!("\"{p}\"") } else { p };
     // Claude Code hands the command to a Unix-like shell, Antigravity to Windows' own
     if p == Provider::Claude { json!({"type": "command", "command": quoted(path.replace('\\', "/"))}) } else { json!({"type": "command", "command": quoted(path), "stack_with_default": true}) }
@@ -71,7 +72,7 @@ pub fn state(p: Provider) -> Link {
     let v = std::fs::read_to_string(settings(p)).ok().and_then(|t| serde_json::from_str::<Value>(t.trim_start_matches('\u{feff}')).ok());
     match v.as_ref().and_then(|v| v.get("statusLine")).filter(|l| !l.is_null()) {
         None => Link::Off,
-        Some(l) if command_of(l) == command_of(&status_line(p)) => Link::On,
+        Some(l) if command_of(l) == command_of(&status_line(p, &here())) => Link::On,
         // ours, from a folder Bubble Bar has since left
         Some(l) if command_of(l).is_some_and(|c| c.contains("bubble-tide")) => Link::Off,
         Some(_) => Link::Taken,
@@ -104,11 +105,21 @@ fn cut(s: &str, i: usize, key: usize) -> Option<String> {
     let (before, after) = (s[..i].trim_end(), &s[end..]);
     Some(match after.trim_start().strip_prefix(',') { Some(rest) => format!("{before}{rest}"), None => format!("{}{after}", before.strip_suffix(',').unwrap_or(before)) })
 }
-fn set_line(p: Provider, on: bool) -> Result<(), &'static str> {
+/// The line in a program's settings, when it is Bubble Bar's.
+fn ours(p: Provider) -> bool {
+    let v = std::fs::read_to_string(settings(p)).ok().and_then(|t| serde_json::from_str::<Value>(t.trim_start_matches('\u{feff}')).ok());
+    v.as_ref().and_then(|v| v.get("statusLine")).and_then(command_of).is_some_and(|c| c.contains("bubble-tide"))
+}
+/// After installing: status lines that were already ours point to the new folder.
+pub fn follow(dir: &Path) { for p in [Provider::Claude, Provider::Gemini] { if ours(p) { let _ = put_line(p, Some(&status_line(p, dir))); } } }
+/// Before removing: takes them out again.
+pub fn leave() { for p in [Provider::Claude, Provider::Gemini] { if ours(p) { let _ = put_line(p, None); } } }
+fn set_line(p: Provider, on: bool) -> Result<(), &'static str> { put_line(p, on.then(|| status_line(p, &here())).as_ref()) }
+fn put_line(p: Provider, line: Option<&Value>) -> Result<(), &'static str> {
     const NO: &str = "Its settings file could not be changed, so it was left as it was.";
     let f = settings(p);
     let old = match std::fs::read_to_string(&f) { Ok(t) => t, Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(), Err(_) => return Err(NO) };
-    let new = edit(&old, on.then(|| status_line(p)).as_ref()).ok_or(NO)?;
+    let new = edit(&old, line).ok_or(NO)?;
     if let Some(d) = f.parent() { let _ = std::fs::create_dir_all(d); }
     write_whole(&std::fs::canonicalize(&f).unwrap_or(f), &new).map_err(|_| NO)
 }

@@ -16,16 +16,19 @@ fn is_on(key: PCWSTR) -> bool {
     let len = b.iter().position(|c| *c == 0).unwrap_or(0);
     r == ERROR_SUCCESS && command().is_some_and(|c| c.eq_ignore_ascii_case(&String::from_utf16_lossy(&b[..len])))
 }
+/// Whether any copy of the program is opened at sign-in.
+pub fn any() -> bool { unsafe { RegGetValueW(HKEY_CURRENT_USER, RUN, NAME, RRF_RT_REG_SZ, None, None, None) == ERROR_SUCCESS } }
+/// Opens the copy in this folder from now on.
+pub fn follow(dir: &std::path::Path) -> bool { write(RUN, &format!("\"{}\"", dir.join("bubble-bar.exe").display())) }
 /// True when it worked.
 pub fn set(want: bool) -> bool { put(RUN, want) }
 fn put(key: PCWSTR, want: bool) -> bool {
     unsafe {
         if !want { let _ = RegDeleteKeyValueW(HKEY_CURRENT_USER, key, NAME); return !is_on(key) }
-        let Some(c) = command() else { return false };
-        let c = wide(&c);
-        RegSetKeyValueW(HKEY_CURRENT_USER, key, NAME, REG_SZ.0, Some(c.as_ptr().cast()), (c.len() * 2) as u32) == ERROR_SUCCESS
+        command().is_some_and(|c| write(key, &c))
     }
 }
+fn write(key: PCWSTR, c: &str) -> bool { let c = wide(c); unsafe { RegSetKeyValueW(HKEY_CURRENT_USER, key, NAME, REG_SZ.0, Some(c.as_ptr().cast()), (c.len() * 2) as u32) == ERROR_SUCCESS } }
 
 #[cfg(test)]
 mod tests {

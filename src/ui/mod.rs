@@ -23,6 +23,8 @@ pub const BAR: PCWSTR = w!("BubbleBar");
 pub const POP: PCWSTR = w!("BubbleBarPop");
 /// Sent with WM_CLOSE by `bubble-bar --quit`, so an ordinary Alt+F4 does not end the bar.
 pub const QUIT: usize = 0xB0BB1E;
+/// Sent the same way when Bubble Bar is opened a second time.
+pub const SHOW: usize = 0xB0BB1F;
 /// Height kept free at the bottom of each screen, as Windows does.
 pub const FOOT: f32 = 48.0;
 
@@ -90,6 +92,14 @@ extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     }
 }
 
+/// Has a running Bubble Bar open its settings, so that opening it again does something to see.
+pub fn show_running() {
+    unsafe {
+        let Ok(h) = FindWindowW(BAR, None) else { return };
+        let _ = AllowSetForegroundWindow(crate::win::util::pid_of(h));
+        let _ = PostMessageW(Some(h), WM_CLOSE, WPARAM(SHOW), LPARAM(0));
+    }
+}
 /// Asks a running Bubble Bar to end, and waits up to five seconds for it.
 pub fn quit_running() -> bool {
     let find = || unsafe { FindWindowW(BAR, None).ok().filter(|h| !h.is_invalid()) };

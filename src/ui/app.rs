@@ -468,6 +468,7 @@ impl App {
             WM_DISPLAYCHANGE | WM_DPICHANGED => { self.rebuild = true; return }
             WM_SETTINGCHANGE | WM_THEMECHANGED => { let l = status::look(); if self.st.set_look(l) { self.redraw(); self.start.dirty = true } return }
             WM_CLOSE if e.w == QUIT => { self.quit = true; return }
+            WM_CLOSE if e.w == SHOW => { self.act(Act::Custom, None); return }
             WM_ENDSESSION => { if e.w != 0 { self.quit = true } return }
             _ => {}
         }
