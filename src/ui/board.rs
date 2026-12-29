@@ -37,14 +37,20 @@ pub fn notes_height(st: &State) -> f32 {
     PAD + HEAD + if st.notes.is_empty() { 64.0 } else { list } + CAL + PAD
 }
 
+/// The part of the notifications bubble that scrolls. The calendar below it stays in view.
+fn shelf(r: Rect) -> Rect { Rect::new(r.x + PAD, r.y + PAD + HEAD, r.w - 2.0 * PAD, r.h - 2.0 * PAD - HEAD - CAL - GAP + 4.0) }
+/// Where the line for scrolling is, in the margin beside the cards, and how long the list is.
+/// `full` is the height the bubble would need to show everything.
+pub fn rail(r: Rect, full: f32) -> (Rect, f32) { let l = shelf(r); (Rect { w: l.w + 13.0, ..l }, l.h + (full - r.h).max(0.0)) }
+
+#[allow(clippy::too_many_arguments)]
 pub fn notes(d: &Pen, st: &State, r: Rect, scroll: f32, by: i32, hover: Option<&Act>, say: &mut Say) {
     let t = &st.theme;
     let w = r.w - 2.0 * PAD;
     d.text("Notifications", Rect::new(r.x + PAD + 6.0, r.y + PAD, 200.0, 28.0), 15.0, true, t.ink, Align::Left);
     if !st.notes.is_empty() { say.button(d, t, Rect::new(r.x + r.w - PAD - 86.0, r.y + PAD, 86.0, 28.0), "Clear all", Act::ClearNotes, hover) }
-    // the calendar stays in view; the list above it moves
     let cal = Rect::new(r.x + PAD, r.y + r.h - PAD - CAL, w, CAL);
-    let list = Rect::new(r.x + PAD, r.y + PAD + HEAD, w, cal.y - r.y - PAD - HEAD - GAP + 4.0);
+    let list = shelf(r);
     if st.notes.is_empty() {
         if st.notes_ok == Some(false) {
             d.wrapped("Windows has not allowed Bubble Bar to show notifications.", Rect::new(list.x + 6.0, list.y, w - 126.0, 40.0), 13.0, t.dim);

@@ -337,7 +337,7 @@ impl App {
         while let Ok(k) = self.keys.try_recv() { self.shortcut(k) }
         if bars { self.redraw() }
     }
-    fn fit_bubble(&mut self) { let l = self.lift(); if let Some(b) = &mut self.bubble && !b.ending() { let _ = b.fit(&self.st, l); b.settle(&self.st) } }
+    fn fit_bubble(&mut self) { let l = self.lift(); if let Some(b) = &mut self.bubble && !b.ending() { let _ = b.fit(&self.st, l); b.settle() } }
     fn language(&mut self) { let l = status::language(); if l != self.st.language { self.st.language = l; self.redraw() } }
 
     /// Once a second: clock, meters, and a check that everything is still in place.
