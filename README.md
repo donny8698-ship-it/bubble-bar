@@ -2,6 +2,8 @@
 
 Bubble Bar replaces the Windows 11 taskbar with a short row of glass pills, and brings back the Windows 7 Start menu: click Start, and every app on your PC is listed.
 
+![Bubble Bar along the bottom of the screen: Start, Search, Task View and File Explorer, three open apps, two usage circles, the weather, the tray with the date and time, and a bell](docs/bar.png)
+
 **[Download bubblebar.exe](https://github.com/donny8698-ship-it/bubble-bar/releases/latest/download/bubblebar.exe)** for 64-bit Windows 11. You do not need Rust or anything else.
 
 > **This is an early version.** It has been tested on one PC, at 100% scaling. It uses parts of Windows that Microsoft does not document, so a Windows update may break it. If that happens, see [Getting your taskbar back](#getting-your-taskbar-back).
