@@ -41,7 +41,7 @@ impl Preview {
 
     pub fn draw(&mut self, st: &State) -> Result<bool> {
         let t = &st.theme;
-        let k = if st.look.motion { (self.born.elapsed().as_secs_f32() / 0.16).min(1.0) } else { 1.0 };
+        let k = if st.look.motion { (self.born.elapsed().as_secs_f32() / 0.1).min(1.0) } else { 1.0 };
         let e = 1.0 - (1.0 - k).powi(3);
         let dy = 10.0 * (1.0 - e);
         let s = Shape::new(Rect::new(M, M + dy, self.w, CH), 16.0, e);

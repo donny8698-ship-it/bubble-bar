@@ -62,7 +62,7 @@ impl Menu {
 
     pub fn draw(&mut self, st: &State) -> Result<bool> {
         let t = &st.theme;
-        let k = if st.look.motion { (self.born.elapsed().as_secs_f32() / 0.14).min(1.0) } else { 1.0 };
+        let k = if st.look.motion { (self.born.elapsed().as_secs_f32() / 0.09).min(1.0) } else { 1.0 };
         let e = 1.0 - (1.0 - k).powi(3);
         let r = Rect::new(M, M + 8.0 * (1.0 - e), self.size.0, self.size.1);
         let s = Shape::new(r, 14.0, e);

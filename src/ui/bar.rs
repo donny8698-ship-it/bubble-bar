@@ -231,6 +231,8 @@ impl Bar {
                 let h = self.hit(x, y).cloned();
                 self.dirty = true;
                 if e.msg == WM_LBUTTONDBLCLK && let Some(Hit::Tray(k)) = &h { return Some(Act::Tray(*k, Click::Double)) }
+                // panels answer the press itself; waiting for the release feels slow
+                if let Some(h @ (Hit::Start | Hit::Search | Hit::Pc | Hit::Tide)) = &h { return self.click(h, How::Click) }
                 self.press = h.map(|hit| Press { hit, x, moved: false });
                 if self.press.is_some() { unsafe { SetCapture(self.glass.hwnd); } } else { return Some(Act::CloseMenu) }
                 None

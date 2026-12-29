@@ -64,7 +64,7 @@ impl Start {
     pub fn new(st: &State, screen: Screen, lift: f32) -> Result<Self> {
         let (at, size, h) = Self::spot(&screen, 12.0, lift);
         let glass = Glass::new(&st.g, POP, w!("Start"), at, size, screen.scale, WINDOW_EX_STYLE(0))?;
-        let s = Self { glass, screen, lift, h, open: false, show: Spring::new(0.0, 3.2, 0.95), view: View::Home, slide: (Instant::now(), 0.0), rows: vec![], long: 0.0, scroll: Spring::new(0.0, 3.4, 0.98), unfolded: HashSet::new(), edit: Edit::default(), half: 0, blink: Instant::now(), hover: None, pick: None, held: None, dirty: true, shown_at: Instant::now() };
+        let s = Self { glass, screen, lift, h, open: false, show: Spring::new(0.0, 7.5, 0.95), view: View::Home, slide: (Instant::now(), 0.0), rows: vec![], long: 0.0, scroll: Spring::new(0.0, 3.4, 0.98), unfolded: HashSet::new(), edit: Edit::default(), half: 0, blink: Instant::now(), hover: None, pick: None, held: None, dirty: true, shown_at: Instant::now() };
         s.outline();
         Ok(s)
     }
@@ -115,6 +115,8 @@ impl Start {
         self.slide.1 = 0.0;
         self.fill(st);
         self.show.target = 1.0;
+        // the first picture is already half there, so the click is answered at once
+        self.show.pos = self.show.pos.max(0.45);
         if !st.look.motion { self.show.snap(1.0) }
         self.dirty = true;
         self.draw(st, 0.0)?;
@@ -126,6 +128,14 @@ impl Start {
         self.open = false;
         self.show.target = 0.0;
         self.dirty = true;
+    }
+    /// Fetches the pictures of the first view ahead of time, so they are there when the menu opens.
+    pub fn warm(&mut self, st: &State) {
+        if self.open { return }
+        self.edit.clear();
+        self.view = View::Home;
+        self.fill(st);
+        for r in &self.rows { if let Kind::App(a) = r.kind && let Some(a) = st.apps.get(a) { let _ = st.images.get(&a.id, &a.path, 0); } }
     }
     pub fn refresh(&mut self, st: &State) { if self.open { let y = self.scroll.target; self.fill(st); self.scroll_to(y, true); self.dirty = true } }
 
@@ -203,12 +213,12 @@ impl Start {
             self.dirty = false;
             return Ok(false);
         }
-        let dy = 14.0 * (1.0 - k);
+        let dy = 12.0 * (1.0 - k);
         let at = |r: Rect| Rect::new(r.x, r.y + dy, r.w, r.h);
         let panel = Shape::new(at(self.panel()), 22.0, k);
         let face = Shape::new(at(self.face()), 20.0, k);
         self.glass.panes(&st.g, &[panel, face])?;
-        let s = if st.look.motion { (self.slide.0.elapsed().as_secs_f32() / 0.2).min(1.0) } else { 1.0 };
+        let s = if st.look.motion { (self.slide.0.elapsed().as_secs_f32() / 0.13).min(1.0) } else { 1.0 };
         moving |= s < 1.0 && self.slide.1 != 0.0;
         let ease = 1.0 - (1.0 - s).powi(3);
         let caret_on = self.open && self.blink.elapsed().as_millis() % 1060 < 530;

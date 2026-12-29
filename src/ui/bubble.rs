@@ -32,6 +32,8 @@ pub struct Bubble {
 
 const M: f32 = 36.0;
 const ROW: f32 = 22.0;
+/// Seconds until the bubble has settled. Its text can be read after about half of this.
+const OPEN: f32 = 0.34;
 
 impl Bubble {
     pub fn new(st: &State, screen: Screen, kind: Kind, anchor: f32, lift: f32) -> Result<Self> {
@@ -52,7 +54,7 @@ impl Bubble {
     pub fn screen(&self) -> Screen { self.screen }
     pub fn ending(&self) -> bool { self.ending.is_some() }
     pub fn finish(&mut self) { if self.ending.is_none() { self.ending = Some(Instant::now()); super::solid(self.glass.hwnd, self.glass.scale, Some(&[])) } }
-    pub fn over(&self, calm: bool) -> bool { self.ending.is_some_and(|e| calm || e.elapsed().as_secs_f32() > 0.48) }
+    pub fn over(&self, calm: bool) -> bool { self.ending.is_some_and(|e| calm || e.elapsed().as_secs_f32() > 0.12) }
 
     /// The text can need more or less room after a refresh or another app is chosen.
     pub fn fit(&mut self, st: &State, lift: f32) -> Result<()> {
@@ -74,7 +76,7 @@ impl Bubble {
         let skin = self.skin();
         let about = (M + self.anchor - self.left, skin.y + skin.h + 32.0);
         // growing out of the button, then settling with a wobble
-        let k = age / 0.72;
+        let k = age / OPEN + 0.12;
         let (mut sx, mut sy) = (track(&[(0.0, 0.07), (0.22, 0.5), (0.42, 1.07), (0.58, 0.965), (0.74, 1.02), (0.88, 0.995), (1.0, 1.0)], k), track(&[(0.0, 0.07), (0.22, 0.62), (0.42, 0.96), (0.58, 1.04), (0.74, 0.985), (0.88, 1.005), (1.0, 1.0)], k));
         // calm has no overshoot, jelly has more of it; eased in so nothing jumps
         let feel = [0.0, 1.0, 2.3][st.prefs.choice(Choice::Feel)];
@@ -82,12 +84,12 @@ impl Bubble {
         for s in [&mut sx, &mut sy] { if *s > 1.0 || k > 0.42 { *s = 1.0 + (*s - 1.0) * much } }
         let mut a = 1.0;
         if let Some(e) = self.ending {
-            let p = e.elapsed().as_secs_f32() / 0.2;
+            let p = e.elapsed().as_secs_f32() / 0.11;
             let s = track(&[(0.0, 1.0), (0.45, 1.05), (1.0, 1.13)], p);
             (sx, sy, a) = (sx * s, sy * s, track(&[(0.0, 1.0), (0.45, 0.85), (1.0, 0.0)], p));
         }
         let r = Rect::new(about.0 + (skin.x - about.0) * sx, about.1 + (skin.y - about.1) * sy, skin.w * sx, skin.h * sy);
-        let w = age / 0.95;
+        let w = age / (OPEN * 1.3);
         let half = (r.w / 2.0, r.h / 2.0);
         let round = |v: &[(f32, f32)], h: f32| { let p = track(v, w); if p > 1.0 { p } else { h * p } };
         // below 1 the figure is a share of the half size, above 1 it is a length
@@ -95,8 +97,8 @@ impl Bubble {
         let ry = if w < 0.42 { half.1 * track(&[(0.2, 1.0), (0.42, 0.9)], w) } else { round(&[(0.42, 100.0), (0.58, 46.0), (0.74, 46.0), (0.88, 37.0), (1.0, 38.0)], half.1) };
         let shape = Shape { r, rx, ry, a };
         self.glass.panes(&st.g, &[Shape { r: r.grow(-0.4), ..shape }])?;
-        let inside = if self.ending.is_some() { (1.0 - self.ending.unwrap().elapsed().as_secs_f32() / 0.08).max(0.0) } else { ((age - 0.3) / 0.28).clamp(0.0, 1.0) };
-        let level = if calm { 1.0 } else { track(&[(0.0, 0.0), (0.6, 1.06), (0.82, 0.985), (1.0, 1.0)], (self.filled.elapsed().as_secs_f32() - 0.28) / 1.1) };
+        let inside = if self.ending.is_some() { (1.0 - self.ending.unwrap().elapsed().as_secs_f32() / 0.06).max(0.0) } else { ((age - 0.07) / 0.11).clamp(0.0, 1.0) };
+        let level = if calm { 1.0 } else { track(&[(0.0, 0.0), (0.6, 1.06), (0.82, 0.985), (1.0, 1.0)], (self.filled.elapsed().as_secs_f32() - 0.06) / 0.6) };
         let vessels = vessels(st, self.kind);
         let text = text(st, self.kind);
         let mut spots = vec![];

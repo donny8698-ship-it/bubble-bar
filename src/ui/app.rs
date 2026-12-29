@@ -15,6 +15,9 @@ pub struct Options {
     pub seconds: Option<u64>,
 }
 
+/// Milliseconds the pointer rests on a button before its preview or name shows.
+const REST: u32 = 200;
+
 enum News { Apps(Vec<Program>), Top(Vec<(String, u64)>), Tide([Option<Reading>; 3]), Net(status::Net) }
 
 struct App {
@@ -197,7 +200,7 @@ impl App {
     fn next(&self) -> u32 {
         let mut ms = 1000u32.saturating_sub(self.second.elapsed().as_millis() as u32).max(1);
         if self.start.open { ms = ms.min(self.start.next_blink()) }
-        for (t, wait) in [(self.rested.as_ref().map(|r| r.2), 380), (self.left, 260)] { if let Some(t) = t { ms = ms.min((wait as u32 + 5).saturating_sub(t.elapsed().as_millis() as u32).max(1)) } }
+        for (t, wait) in [(self.rested.as_ref().map(|r| r.2), REST), (self.left, 260)] { if let Some(t) = t { ms = ms.min((wait + 5).saturating_sub(t.elapsed().as_millis() as u32).max(1)) } }
         if let Some((_, _, t)) = self.wants { ms = ms.min(t.saturating_duration_since(Instant::now()).as_millis() as u32 + 1) }
         ms
     }
@@ -239,7 +242,7 @@ impl App {
         while let Ok(n) = self.news.try_recv() {
             bars = true;
             match n {
-                News::Apps(a) => { self.st.set_apps(a); self.start.refresh(&self.st) }
+                News::Apps(a) => { self.st.set_apps(a); self.start.refresh(&self.st); self.start.warm(&self.st) }
                 News::Top(t) => { self.st.top = t; self.fit_bubble() }
                 News::Tide(t) => { self.st.tide = t; self.fit_bubble() }
                 News::Net(n) => self.st.net = n,
@@ -292,7 +295,7 @@ impl App {
 
     /// Previews and name labels, after the pointer has rested on something.
     fn waits(&mut self) {
-        if let Some((bar, hit, t)) = self.rested.clone() && t.elapsed().as_millis() >= 380 {
+        if let Some((bar, hit, t)) = self.rested.clone() && t.elapsed().as_millis() as u32 >= REST {
             self.rested = None;
             if self.menu.is_some() || self.start.open || self.bubble.as_ref().is_some_and(|b| !b.ending()) { return }
             let lift = self.lift();
@@ -486,8 +489,11 @@ impl App {
                 let (s, x) = (self.bars[here].screen, self.bars[here].spots().iter().find(|s| s.1 == Hit::Start).map_or(12.0, |s| s.0.x));
                 // apps may have been installed or removed since
                 if self.apps_read.elapsed().as_secs() >= 60 { self.apps_read = Instant::now(); self.apps_due = Some(Instant::now()) }
+                let began = Instant::now();
                 let _ = self.start.show(&self.st, s, x);
+                self.clocked("start", began);
                 self.give_keys(self.start.glass.hwnd);
+                self.clocked("start, with keyboard", began);
             }
             Act::Bubble(k) => {
                 let was = self.bubble.as_ref().is_some_and(|b| b.kind == k && !b.ending());
@@ -496,12 +502,15 @@ impl App {
                 if k == Kind::Pc { self.find_top() }
                 let (s, x) = (self.bars[here].screen, self.bars[here].anchor(if k == Kind::Pc { &Hit::Pc } else { &Hit::Tide }));
                 let lift = self.lift();
+                let began = Instant::now();
                 if let Ok(mut b) = Bubble::new(&self.st, s, k, x, lift) {
                     let _ = b.draw(&self.st);
                     b.glass.show(true);
+                    self.clocked("bubble", began);
                     let h = b.glass.hwnd;
                     self.bubble = Some(b);
                     self.give_keys(h);
+                    self.clocked("bubble, with keyboard", began);
                 }
             }
             Act::Pick(p) => { self.st.choose(Some(p)); self.fit_bubble(); self.redraw() }
@@ -593,6 +602,8 @@ impl App {
             Act::Source(p) => { self.st.choose(p); self.redraw(); if let Some(c) = &mut self.custom { c.dirty = true } }
         }
     }
+    /// How long something took to appear, printed in timed test runs.
+    fn clocked(&self, what: &str, since: Instant) { if self.opt.seconds.is_some() { println!("{what}: {:.1} ms", since.elapsed().as_secs_f32() * 1000.0) } }
     fn back_to_start(&mut self) { if self.start.open { self.start.refresh(&self.st); self.give_keys(self.start.glass.hwnd) } }
 
     fn press_app(&mut self, id: &str, how: How, bar: usize) {
