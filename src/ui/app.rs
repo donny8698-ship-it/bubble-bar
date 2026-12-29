@@ -27,6 +27,10 @@ struct App {
     start: Start,
     bubble: Option<Bubble>,
     cards: Cards,
+    /// What Windows' pop-up shows now, those just pressed, and whether the list was open when the cards were last set.
+    live: Vec<notes::Card>,
+    pressed: Vec<Vec<i32>>,
+    listing: bool,
     custom: Option<Custom>,
     find: Option<Find>,
     files: (Sender<(u64, crate::core::names::Query)>, Receiver<files::Hits>),
@@ -105,7 +109,7 @@ pub fn run(opt: Options) -> Result<()> {
         keys::start(tk, wake);
     }
     let mut a = App {
-        opt, st, bars, start, bubble: None, cards, custom: None, find: None, files: (files::start(tf, wake), files_rx), menu: None, preview: None, tip: None, meter, volume: Default::default(), rested: None, left: None, last_popup: None,
+        opt, st, bars, start, bubble: None, cards, live: vec![], pressed: vec![], listing: false, custom: None, find: None, files: (files::start(tf, wake), files_rx), menu: None, preview: None, tip: None, meter, volume: Default::default(), rested: None, left: None, last_popup: None,
         windows, tray: tray_rx, shell: shell_rx, ask, notes: None, looked: now(), unseen: false, media: (media::start(tm, wake), media_rx), watching: false, keys: keys_rx, news, tell, wake, second: Instant::now(), apps_due: None, apps_read: Instant::now(), top_due: None, wants: None, rebuild: false, quit: false, frames: 0, slow: vec![], gaps: vec![], turns: 0, shown: (None, vec![]), spent: [Duration::ZERO; 3], parts: String::new(), places: String::new(),
     };
     keys::MENU.store(a.st.prefs.on(Switch::Keys), Relaxed);
@@ -243,7 +247,7 @@ impl App {
         let on = self.st.prefs.on(Switch::Notes);
         if on == self.notes.is_some() { return }
         self.notes = on.then(|| { let (t, r) = channel(); (notes::start(t, self.wake), r) });
-        if !on { (self.st.notes_ok, self.st.unread) = (None, 0); self.st.notes.clear(); self.cards.clear() }
+        if !on { (self.st.notes_ok, self.st.unread) = (None, 0); self.st.notes.clear(); self.live.clear(); self.cards.clear() }
         self.unseen_popup();
     }
     /// Windows' own pop-up is out of sight only while ours is known to work.
@@ -251,6 +255,15 @@ impl App {
         let hide = !self.opt.beside && self.st.notes_ok == Some(true) && self.notes.is_some() && notes::alive() && !notes::REVEAL.load(Relaxed);
         if hide { taskbar::hide_popup() } else if self.unseen { taskbar::show_popup() }
         self.unseen = hide;
+    }
+    fn list_open(&self) -> bool { self.bubble.as_ref().is_some_and(|b| b.kind == Kind::Notes && !b.ending()) }
+    /// Cards for what Windows shows now, except those the open list has already, and those just dealt with.
+    fn set_cards(&mut self) {
+        self.listing = self.list_open();
+        let (listing, live) = (self.listing, &self.live);
+        self.pressed.retain(|k| live.iter().any(|c| c.key == *k));
+        let v = live.iter().filter(|c| !self.pressed.contains(&c.key) && !(listing && self.st.notes.iter().any(|n| n.app == c.app && n.title == c.title))).cloned().collect();
+        let _ = self.cards.set(&self.st, v);
     }
     fn tell_notes(&self, a: notes::Ask) { if let Some((n, _)) = &self.notes { let _ = n.send(a); } }
     fn count_unread(&mut self) {
@@ -284,14 +297,11 @@ impl App {
         while let Some(Ok(n)) = self.notes.as_ref().map(|n| n.1.try_recv()) {
             match n {
                 notes::News::Allowed(a) => { self.st.notes_ok = Some(a); self.unseen_popup() }
-                notes::News::List(v) => { self.st.notes = v; self.count_unread(); self.fit_bubble() }
-                notes::News::Cards(v) => {
-                    // the open list shows it already
-                    let v = if self.bubble.as_ref().is_some_and(|b| b.kind == Kind::Notes && !b.ending()) { vec![] } else { v };
-                    let _ = self.cards.set(&self.st, v);
-                }
+                notes::News::List(v) => { self.st.notes = v; self.count_unread(); self.fit_bubble(); self.set_cards() }
+                notes::News::Cards(v) => { self.live = v; self.set_cards() }
             }
         }
+        if self.unseen == notes::REVEAL.load(Relaxed) && self.notes.is_some() && self.st.notes_ok == Some(true) { self.unseen_popup() }
         while let Ok((p, art)) = self.media.1.try_recv() {
             self.st.media = p;
             if let Some(a) = art { self.st.art = a.and_then(|i| self.st.g.bitmap(i.w, i.h, &i.px).ok()) }
@@ -395,6 +405,7 @@ impl App {
         self.bars = screens.iter().map(|s| Bar::new(&self.st, *s, lift)).collect::<Result<_>>()?;
         self.start = Start::new(&self.st, screens[0], lift)?;
         self.cards = Cards::new(&self.st, screens[0], lift)?;
+        self.set_cards();
         self.watching = false;
         for b in &mut self.bars { b.draw(&self.st, 0.0)?; b.glass.show(true) }
         if !self.opt.beside { taskbar::hide(); }
@@ -421,6 +432,7 @@ impl App {
         lap("bars");
         if self.start.dirty || (self.start.open && self.start.next_blink() >= 520) { let m = self.start.draw(&self.st, dt)?; self.start.dirty = m; moving |= m }
         if let Some(f) = &mut self.find && (f.dirty || f.open && f.next_blink() >= 520) { moving |= f.draw(&self.st, dt)? }
+        if self.listing != self.list_open() { self.set_cards() }
         lap("start");
         if self.bubble.as_ref().is_some_and(|b| b.over(calm)) { self.bubble = None }
         if let Some(b) = &mut self.bubble && b.dirty { moving |= b.draw(&self.st, dt)?; }
@@ -604,7 +616,7 @@ impl App {
                 if was { return }
                 match k {
                     Kind::Gauges => self.find_top(),
-                    Kind::Notes => { self.tell_notes(notes::Ask::List); self.cards.clear(); self.looked = now(); self.st.unread = 0; self.redraw() }
+                    Kind::Notes => { self.tell_notes(notes::Ask::List); self.looked = now(); self.st.unread = 0; self.redraw() }
                     Kind::Widgets => {}
                 }
                 let (s, x) = (self.bars[here].screen, self.bars[here].anchor(&from));
@@ -635,6 +647,7 @@ impl App {
                 if !over { self.tell_notes(notes::Ask::Press(key.clone(), p)) }
                 else if p == Press::Open && !c.icon.is_empty() { apps::open(&c.icon, apps::How::Normal) }
                 self.cards.drop(&key);
+                self.pressed.push(key);
             }
             Act::Pick(p) => { self.st.choose(Some(p)); self.fit_bubble(); self.redraw() }
             Act::Panel(p) => { self.close(); let s = self.bars[here].screen; let _ = self.ask.send(shell::Ask::Open(p, s.all.left + 4, s.main)); }

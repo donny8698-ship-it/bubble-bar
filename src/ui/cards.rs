@@ -35,7 +35,8 @@ impl Cards {
     pub fn set(&mut self, st: &State, v: Vec<Card>) -> Result<()> {
         for o in &mut self.all {
             match v.iter().find(|c| c.key == o.card.key) {
-                Some(c) => { if *c != o.card { o.card = c.clone(); o.h = tall(st, c) } }
+                // it may have been on its way out
+                Some(c) => { (o.over, o.ending) = (false, None); if *c != o.card { o.card = c.clone(); o.h = tall(st, c) } }
                 None => o.over = true, // its buttons can no longer be pressed
             }
         }

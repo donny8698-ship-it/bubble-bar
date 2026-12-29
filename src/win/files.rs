@@ -91,67 +91,89 @@ fn walk(index: &RwLock<Index>, drives: &[String], gently: bool) {
     }); });
 }
 
+/// How the drives are being listed anew, and what has changed since that began.
+struct Relist { done: Receiver<Index>, since: HashMap<String, bool> }
+
 /// Keeps the list true: from the last run first, then the drives themselves, then every change.
 fn keep(index: Shared, me: &str, changed: Sender<Told>, changes: Receiver<Told>) {
     let all = drives();
     // listening starts before listing, so nothing slips through between the two
-    for d in &all { let (d, c) = (d.clone(), changed.clone()); std::thread::spawn(move || watch(&d, c)); }
+    for d in all.iter().filter(|d| !can_be_unplugged(d)) { let (d, c) = (d.clone(), changed.clone()); std::thread::spawn(move || watch(&d, c)); }
     match std::fs::read(store()).ok().and_then(|b| Index::load(&b)) { Some(i) => *index.write().unwrap() = i, None => LISTING.store(true, Relaxed) }
-    let mut whole = 0;
+    let mut whole = usize::MAX;
     let mut listed: Option<Instant> = None;
     let mut lost = true;
-    let mut waiting: HashMap<String, bool> = HashMap::new();
+    let mut busy: Option<Relist> = None;
+    if LISTING.load(Relaxed) {
+        // the first time, what has been found so far can be searched already
+        walk(&index, &all, false);
+        whole = settle(&index);
+        LISTING.store(false, Relaxed);
+        (lost, listed) = (false, Some(Instant::now()));
+    }
     loop {
-        if lost && listed.is_none_or(|t| t.elapsed() > Duration::from_secs(600)) {
+        if lost && busy.is_none() && listed.is_none_or(|t| t.elapsed() > Duration::from_secs(600)) {
             lost = false;
-            if LISTING.load(Relaxed) { walk(&index, &all, false) } else {
-                let new = RwLock::new(Index::new(me));
-                walk(&new, &all, true);
-                let new = new.into_inner().unwrap();
-                // a drive that could not be read just now does not empty the list
-                if new.len() > 1000 || index.read().unwrap().is_empty() { *index.write().unwrap() = new }
-            }
-            index.write().unwrap().trim();
-            LISTING.store(false, Relaxed);
-            listed = Some(Instant::now());
-            let bytes = { let i = index.read().unwrap(); whole = i.len(); i.save() };
-            write_bytes(&store(), &bytes);
+            let (tell, done) = channel();
+            let (me, all) = (me.to_string(), all.clone());
+            std::thread::spawn(move || { let i = RwLock::new(Index::new(&me)); walk(&i, &all, true); let _ = tell.send(i.into_inner().unwrap()); });
+            busy = Some(Relist { done, since: HashMap::new() });
         }
         // changes come in bursts, so a moment's worth is dealt with together
-        match changes.recv_timeout(Duration::from_secs(60)) {
-            Ok(Told::Lost) => lost = true,
-            Ok(Told::Changed(v)) => {
-                for c in v { *waiting.entry(c.path).or_default() |= c.went }
+        match changes.recv_timeout(Duration::from_secs(if busy.is_some() { 1 } else { 60 })) {
+            Ok(first) => {
                 std::thread::sleep(Duration::from_millis(250));
-                while let Ok(t) = changes.try_recv() { match t { Told::Lost => lost = true, Told::Changed(v) => for c in v { *waiting.entry(c.path).or_default() |= c.went } } }
-                for (path, went) in waiting.drain() { look_again(&index, &path, went) }
+                let mut now: HashMap<String, bool> = HashMap::new();
+                for t in std::iter::once(first).chain(changes.try_iter()) { match t { Told::Lost => lost = true, Told::Changed(v) => for c in v { *now.entry(c.path).or_default() |= c.went } } }
+                for (path, went) in &now { look_again(&index, path, *went) }
+                if let Some(b) = &mut busy { for (p, w) in now { *b.since.entry(p).or_default() |= w } }
             }
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => return,
         }
+        if let Some(b) = &busy {
+            match b.done.try_recv() {
+                Ok(new) => {
+                    // a drive that could not be read just now does not empty the list
+                    if new.len() > 1000 || index.read().unwrap().is_empty() {
+                        let new = RwLock::new(new);
+                        for (p, w) in &b.since { look_again(&new, p, *w) }
+                        *index.write().unwrap() = new.into_inner().unwrap();
+                    }
+                    whole = settle(&index);
+                    (listed, busy) = (Some(Instant::now()), None);
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => { (listed, busy, lost) = (Some(Instant::now()), None, true) }
+                Err(_) => {}
+            }
+        }
         // things that have come and gone take room until the next listing
-        if index.read().unwrap().len() > whole + 200_000 { lost = true }
+        if index.read().unwrap().len() > whole.saturating_add(200_000) { lost = true }
     }
+}
+/// After a listing: gives back spare memory and keeps a copy on disk. Returns how many there are.
+fn settle(index: &RwLock<Index>) -> usize {
+    index.write().unwrap().trim();
+    let (n, bytes) = { let i = index.read().unwrap(); (i.len(), i.save()) };
+    write_bytes(&store(), &bytes);
+    n
 }
 
 /// Brings the list up to date with what is at a path now.
 fn look_again(index: &RwLock<Index>, path: &str, went: bool) {
-    let mut a = WIN32_FILE_ATTRIBUTE_DATA::default();
-    let p = wide(&format!("\\\\?\\{path}"));
-    let there = unsafe { GetFileAttributesExW(PCWSTR(p.as_ptr()), GetFileExInfoStandard, (&raw mut a).cast()) };
-    if let Err(e) = &there {
+    let f = match look(path) {
+        Ok(f) => f,
         // in use or not allowed is not the same as gone
-        if [ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND].iter().any(|x| e.code() == x.to_hresult()) { index.write().unwrap().gone(path) }
-        return;
-    }
-    let dir = a.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY.0 != 0;
+        Err(e) => { if [ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND].iter().any(|x| e.code() == x.to_hresult()) { index.write().unwrap().gone(path) } return }
+    };
+    let dir = f.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY.0 != 0;
     let new = {
         let mut i = index.write().unwrap();
         // a folder that was taken away and made again has other things in it
         if went && dir { i.gone(path) }
-        i.here(path, dir, minutes(a.ftLastWriteTime), hidden(a.dwFileAttributes))
+        i.here(path, dir, minutes(f.ftLastWriteTime), hidden(f.dwFileAttributes))
     };
-    if !new || a.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT.0 | FILE_ATTRIBUTE_RECALL_ON_OPEN.0) != 0 { return }
+    if !new || leads_away(&f) { return }
     let mut todo = vec![path.to_string()];
     while let Some(d) = todo.pop() {
         let (kids, away) = list(&d);
@@ -160,13 +182,35 @@ fn look_again(index: &RwLock<Index>, path: &str, went: bool) {
     }
 }
 
+/// Drives on a USB cable. Listening to one would keep it from being removed safely, so those are only
+/// listed when Bubble Bar starts, and whenever the others are listed again.
+fn can_be_unplugged(drive: &str) -> bool {
+    use windows::Win32::System::{IO::DeviceIoControl, Ioctl::*};
+    unsafe {
+        let p = wide(&format!("\\\\.\\{drive}"));
+        let Ok(h) = CreateFileW(PCWSTR(p.as_ptr()), 0, FILE_SHARE_READ | FILE_SHARE_WRITE, None, OPEN_EXISTING, FILE_FLAGS_AND_ATTRIBUTES(0), None) else { return false };
+        let ask = STORAGE_PROPERTY_QUERY { PropertyId: StorageDeviceProperty, QueryType: PropertyStandardQuery, ..Default::default() };
+        let (mut out, mut n) = ([0u64; 128], 0u32);
+        let r = DeviceIoControl(h, IOCTL_STORAGE_QUERY_PROPERTY, Some((&raw const ask).cast()), size_of_val(&ask) as u32, Some(out.as_mut_ptr().cast()), size_of_val(&out) as u32, Some(&mut n), None);
+        let _ = CloseHandle(h);
+        if r.is_err() || (n as usize) < size_of::<STORAGE_DEVICE_DESCRIPTOR>() { return false }
+        let d = &*out.as_ptr().cast::<STORAGE_DEVICE_DESCRIPTOR>();
+        // USB, FireWire, SD card
+        d.RemovableMedia != 0 || matches!(d.BusType.0, 7 | 4 | 12)
+    }
+}
+
 /// Passes on every change on a drive, for as long as there is someone to tell.
 fn watch(drive: &str, tell: Sender<Told>) {
     let mut buf = vec![0u32; 256 * 1024 / 4];
+    let (mut wait, mut missed) = (30, false);
     loop {
+        let began = Instant::now();
         let p = wide(&format!("{drive}\\"));
         let h = unsafe { CreateFileW(PCWSTR(p.as_ptr()), FILE_LIST_DIRECTORY.0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, None, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, None) };
         if let Ok(h) = h {
+            // what happened while it could not be listened to is found by listing it again
+            if std::mem::take(&mut missed) && tell.send(Told::Lost).is_err() { unsafe { let _ = CloseHandle(h); } return }
             loop {
                 let mut n = 0;
                 let what = FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_DIR_NAME | FILE_NOTIFY_CHANGE_LAST_WRITE;
@@ -182,9 +226,10 @@ fn watch(drive: &str, tell: Sender<Told>) {
             }
             unsafe { let _ = CloseHandle(h); }
         }
-        // the drive was taken out or is busy; what happens meanwhile is missed
-        std::thread::sleep(Duration::from_secs(30));
-        if tell.send(Told::Lost).is_err() { return }
+        // the drive was taken out, is locked or busy; one that stays that way is asked less and less often
+        missed = true;
+        wait = if began.elapsed().as_secs() > 60 { 30 } else { (wait * 2).min(3600) };
+        std::thread::sleep(Duration::from_secs(wait));
     }
 }
 /// Reads Windows' packed records: next, action, length of the name in bytes, name.
@@ -197,7 +242,7 @@ fn read_changes(b: &[u8], drive: &str) -> Vec<Change> {
         // programs write to their own files all day; when is only of interest for people's files
         let low = name.to_ascii_lowercase();
         let own = low.starts_with("users\\") && !low.contains("\\appdata\\") && !low.contains("\\.");
-        if (action != FILE_ACTION_MODIFIED.0 || own || !drive.eq_ignore_ascii_case("c:")) && !low.contains("\\temp\\") && !low.starts_with("$recycle.bin") {
+        if (action != FILE_ACTION_MODIFIED.0 || own || !drive.eq_ignore_ascii_case("c:")) && !low.contains("\\appdata\\local\\temp\\") && !low.starts_with("windows\\temp\\") && !low.starts_with("$recycle.bin") {
             v.push(Change { path: format!("{drive}\\{name}"), went: matches!(action, 2 | 4) })
         }
         if next == 0 { break }
@@ -242,27 +287,27 @@ fn answer(index: Shared, asked: Receiver<(u64, Query)>, changed: Sender<Told>, t
     }
 }
 
-fn look(path: &str) -> Option<WIN32_FIND_DATAW> {
+fn look(path: &str) -> Result<WIN32_FIND_DATAW> {
     let mut f = WIN32_FIND_DATAW::default();
     let p = wide(&format!("\\\\?\\{path}"));
     unsafe {
-        let h = FindFirstFileExW(PCWSTR(p.as_ptr()), FindExInfoBasic, (&raw mut f).cast(), FindExSearchNameMatch, None, FIND_FIRST_EX_FLAGS(0)).ok()?;
+        let h = FindFirstFileExW(PCWSTR(p.as_ptr()), FindExInfoBasic, (&raw mut f).cast(), FindExSearchNameMatch, None, FIND_FIRST_EX_FLAGS(0))?;
         let _ = FindClose(h);
     }
-    Some(f)
+    Ok(f)
 }
 /// The folder's name with its capitals, remembered for the next one in it.
 fn proper(dir: &str, known: &mut HashMap<String, String>) -> Option<String> {
     let Some((up, _)) = dir.rsplit_once('\\') else { return Some(dir.to_uppercase()) };
     if let Some(d) = known.get(dir) { return Some(d.clone()) }
     let up = proper(up, known)?;
-    let d = format!("{up}\\{}", name_of(&look(dir)?));
+    let d = format!("{up}\\{}", name_of(&look(dir).ok()?));
     known.insert(dir.into(), d.clone());
     Some(d)
 }
 /// None when it is no longer there.
 fn details(path: &str, known: &mut HashMap<String, String>) -> Option<Found> {
-    let f = look(path)?;
+    let f = look(path).ok()?;
     let up = proper(path.rsplit_once('\\')?.0, known)?;
     let name = name_of(&f);
     let place = match up.rsplit_once('\\') { Some((_, n)) => n.to_string(), None => format!("Drive {up}") };
@@ -340,6 +385,8 @@ mod tests {
         assert!(find(&i, "fresh").is_empty());
     }
     #[test]
+    fn the_windows_drive_stays_put() { assert!(drives().contains(&"C:".into()) && !can_be_unplugged("C:") && !can_be_unplugged("?:")) }
+    #[test]
     fn records_from_windows() {
         let one = |next: u32, action: u32, name: &str| { let n: Vec<u8> = name.encode_utf16().flat_map(|c| c.to_le_bytes()).collect(); let mut v: Vec<u8> = [next, action, n.len() as u32].iter().flat_map(|x| x.to_le_bytes()).collect(); v.extend(n); v.resize(v.len().next_multiple_of(4), 0); v };
         let a = one(0, 5, "Users\\Mei\\中.txt");
@@ -349,6 +396,8 @@ mod tests {
         b.extend(&a);
         let v = read_changes(&b, "C:");
         assert_eq!(v.iter().map(|c| (c.path.as_str(), c.went)).collect::<Vec<_>>(), [("C:\\Users\\Mei\\Old", true), ("C:\\Users\\Mei\\中.txt", false)]);
+        assert_eq!(read_changes(&one(0, 1, "Users\\Mei\\Documents\\Temp\\new.txt"), "C:").len(), 1);
+        assert!(read_changes(&one(0, 1, "Users\\Mei\\AppData\\Local\\Temp\\x"), "C:").is_empty());
         for n in 0..b.len() { read_changes(&b[..n], "C:"); }
         assert!(read_changes(&one(0, 3, "Users\\Mei\\AppData\\x.log"), "C:").is_empty());
         assert_eq!(read_changes(&one(0, 1, "Users\\Mei\\AppData\\x.log"), "C:").len(), 1);

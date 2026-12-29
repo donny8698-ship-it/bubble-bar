@@ -52,42 +52,41 @@ fn run(rx: Receiver<Ask>, tell: Sender<News>, wake: Wake) -> Result<()> {
     let ui: IUIAutomation = unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER)? };
     let (mut list, mut cards): (Vec<Note>, Vec<Card>) = (vec![], vec![]);
     let mut listed: Option<Instant> = None;
-    let mut up: Option<Instant> = None;
+    // since when there has been something on the pop-up that could not be read
+    let mut blank: Option<Instant> = None;
+    // pressing something on this one did not work, so Windows' own has to be used
+    let mut stuck = false;
     loop {
         BEAT.store(now(), Relaxed);
-        if listed.is_none_or(|t| t.elapsed() >= Duration::from_secs(20)) {
-            listed = Some(Instant::now());
-            if let Ok(v) = waiting(&l) && v != list { list = v; if !say(News::List(list.clone())) { return Ok(()) } }
-        }
         let showing = taskbar::popup_up();
-        let mut next = Duration::from_secs(20);
-        if showing {
-            let since = *up.get_or_insert_with(Instant::now);
-            let mut v = read(&ui).unwrap_or_default();
-            for c in &mut v { c.icon = list.iter().find(|n| n.app == c.app).map(|n| n.icon.clone()).unwrap_or_default() }
-            if v.is_empty() && cards.is_empty() {
-                next = Duration::from_millis(30);
-                if since.elapsed() >= PATIENCE && !REVEAL.swap(true, Relaxed) { taskbar::show_popup() }
-            } else {
-                next = Duration::from_millis(200);
-                if v != cards {
-                    // a new one is in the list as well by now
-                    if v.iter().any(|c| !cards.iter().any(|o| o.key == c.key)) { listed = None; next = Duration::from_millis(30) }
-                    cards = v;
-                    if !say(News::Cards(cards.clone())) { return Ok(()) }
-                }
-            }
-        } else {
-            up = None;
-            if REVEAL.swap(false, Relaxed) { wake.now() }
-            if !cards.is_empty() { cards.clear(); if !say(News::Cards(vec![])) { return Ok(()) } }
+        // when reading fails for a moment, what was there still is
+        let (mut v, whole) = if showing { read(&ui).unwrap_or_else(|_| (cards.clone(), false)) } else { (vec![], true) };
+        // a new one is in the list as well by now; the list goes first, so the two can be compared
+        let new = v.iter().any(|c| !cards.iter().any(|o| o.key == c.key));
+        if new || listed.is_none_or(|t| t.elapsed() >= Duration::from_secs(20)) {
+            listed = Some(Instant::now());
+            if let Ok(n) = waiting(&l) && n != list { list = n; if !say(News::List(list.clone())) { return Ok(()) } }
         }
+        for c in &mut v { if let Some(n) = list.iter().find(|n| n.app == c.app) { c.icon = n.icon.clone() } }
+        let puzzled = showing && (!whole || v.is_empty() && cards.is_empty());
+        if puzzled { blank.get_or_insert_with(Instant::now); } else { blank = None }
+        let lost = blank.is_some_and(|t| t.elapsed() >= PATIENCE);
+        stuck &= showing;
+        let mut next = if !showing { Duration::from_secs(20) } else if puzzled && !lost || new { Duration::from_millis(30) } else if lost { Duration::from_millis(500) } else { Duration::from_millis(200) };
+        if v != cards {
+            // going from one to the next leaves a gap; look again soon
+            if v.is_empty() && showing { next = Duration::from_millis(30) }
+            cards = v;
+            if !say(News::Cards(cards.clone())) { return Ok(()) }
+        }
+        let reveal = lost || stuck;
+        if REVEAL.swap(reveal, Relaxed) != reveal { if reveal { taskbar::show_popup() } wake.now() }
         match rx.recv_timeout(next) {
-            Ok(Ask::Look) => { up.get_or_insert_with(Instant::now); }
+            Ok(Ask::Look) => {}
             Ok(Ask::List) => listed = None,
             Ok(Ask::Remove(id)) => { let _ = l.RemoveNotification(id); listed = None }
             Ok(Ask::Clear) => { let _ = l.ClearNotifications(); listed = None }
-            Ok(Ask::Press(key, p)) => { press(&ui, &key, p); }
+            Ok(Ask::Press(key, p)) => stuck |= !press(&ui, &key, p) && taskbar::popup_up(),
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => return Ok(()),
         }
@@ -112,8 +111,10 @@ fn waiting(l: &UserNotificationListener) -> Result<Vec<Note>> {
 }
 
 /// The notifications on Windows' pop-up, top to bottom, each with the element it was read from.
-fn find(ui: &IUIAutomation) -> Result<Vec<(Card, IUIAutomationElement, Vec<IUIAutomationElement>, Option<IUIAutomationElement>)>> {
-    let Some(h) = taskbar::popup() else { return Ok(vec![]) };
+type Read = (Card, IUIAutomationElement, Vec<IUIAutomationElement>, Option<IUIAutomationElement>);
+/// Also whether every one of them could be read.
+fn find(ui: &IUIAutomation) -> Result<(Vec<Read>, bool)> {
+    let Some(h) = taskbar::popup() else { return Ok((vec![], true)) };
     unsafe {
         let want = ui.CreateCacheRequest()?;
         for p in [UIA_AutomationIdPropertyId, UIA_NamePropertyId, UIA_ClassNamePropertyId, UIA_ControlTypePropertyId, UIA_RuntimeIdPropertyId] { want.AddProperty(p)? }
@@ -121,7 +122,7 @@ fn find(ui: &IUIAutomation) -> Result<Vec<(Card, IUIAutomationElement, Vec<IUIAu
         let text = |b: Result<BSTR>| b.map(|b| String::from_utf16_lossy(&b)).unwrap_or_default();
         let root = ui.ElementFromHandle(h)?;
         let tops = root.FindAllBuildCache(TreeScope_Descendants, &ui.CreatePropertyCondition(UIA_ClassNamePropertyId, &windows::Win32::System::Variant::VARIANT::from("FlexibleToastView"))?, &want)?;
-        let mut v = vec![];
+        let (mut v, mut whole) = (vec![], true);
         for i in 0..tops.Length()? {
             let e = tops.GetElement(i)?;
             let key = ids(&e);
@@ -145,12 +146,12 @@ fn find(ui: &IUIAutomation) -> Result<Vec<(Card, IUIAutomationElement, Vec<IUIAu
             c.body = words.join("\n");
             // a reply needs a place to type; that is in the app itself
             if c.typing { c.buttons.clear(); verbs.clear() }
-            if !(c.title.is_empty() && c.body.is_empty()) { v.push((c, e, verbs, away)) }
+            if c.title.is_empty() && c.body.is_empty() { whole = false } else { v.push((c, e, verbs, away)) }
         }
-        Ok(v)
+        Ok((v, whole))
     }
 }
-fn read(ui: &IUIAutomation) -> Result<Vec<Card>> { Ok(find(ui)?.into_iter().map(|x| x.0).collect()) }
+fn read(ui: &IUIAutomation) -> Result<(Vec<Card>, bool)> { let (v, whole) = find(ui)?; Ok((v.into_iter().map(|x| x.0).collect(), whole)) }
 
 /// A number list that stays the same for as long as the element exists.
 unsafe fn ids(e: &IUIAutomationElement) -> Vec<i32> {
@@ -164,7 +165,7 @@ unsafe fn ids(e: &IUIAutomationElement) -> Vec<i32> {
 }
 
 fn press(ui: &IUIAutomation, key: &[i32], p: Press) -> bool {
-    let Ok(v) = find(ui) else { return false };
+    let Ok((v, _)) = find(ui) else { return false };
     let Some((_, e, verbs, away)) = v.into_iter().find(|c| c.0.key == key) else { return false };
     let Some(e) = (match p { Press::Open => Some(e), Press::Away => away, Press::Button(n) => verbs.into_iter().nth(n) }) else { return false };
     unsafe {

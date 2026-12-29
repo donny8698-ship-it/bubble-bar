@@ -4,10 +4,12 @@ A glass taskbar for Windows 11 with a Windows 7 style Start menu and small usage
 
 - **Floating glass pills**, grouped in the centre, with live blur behind them.
 - **A Start menu that lists everything.** Pinned and recent apps first, then *All Programs* with every app and its folders, A to Z. Start typing to search.
-- **PC bubble.** Three small rings for processor, memory and drive C:. Click for details.
-- **Tide bubble.** How much of your Claude, ChatGPT or Gemini limit is used, when that can really be read. It never guesses.
+- **Launch bubble.** Start, Search, Task View and File Explorer together in one pill.
+- **Search.** Finds files, folders and apps by name as you type, in a window laid out like a file browser, with mist over the rest of the screen.
+- **Gauges.** A small dashboard for processor, memory and drive C:, and for how much of your Claude, ChatGPT or Gemini limit is used. Click for full dials. It shows a dash when a figure cannot really be read; it never guesses.
+- **Notifications and widgets.** Notifications arrive as glass cards and wait behind the bell. The weather button opens weather, what is playing, a calendar and your usage.
 - **Make it yours.** A settings page for colour, shape, buttons and movement, with the real bar as the preview.
-- **Windows' own panels.** Calendar, notifications, quick settings, Widgets and Task View are opened, not replaced.
+- **Windows' own panels.** Quick settings and Task View are opened, not replaced.
 
 It uses no internet connection, needs no administrator rights, and changes no Windows files.
 
@@ -55,6 +57,18 @@ Keep the three `.exe` files in the same folder. If `bubble-guard.exe` is missing
 
 Leave Windows' *Automatically hide the taskbar* off: Windows keeps the space free that Bubble Bar uses.
 
+## Search
+
+Click Search. Type part of a name; several words all have to match. The arrow keys, Enter and Esc work.
+
+To be this quick, Bubble Bar keeps a list of the names, folders and dates of the files on your drives in `%USERPROFILE%\.bubble-bar\files.bin`, and listens for changes. It never reads what is inside the files for this, and the list stays on your PC. The first listing takes a little while; you can search what has been found so far. Some folders of Windows' own and temporary files are left out. USB drives are listed when Bubble Bar starts and are not listened to, so that they can be removed safely.
+
+## Notifications
+
+Windows asks once whether Bubble Bar may read notifications. While it may, Windows' own pop-up is made invisible and ours is shown instead. If one cannot be read, Windows' own is shown. It comes back when Bubble Bar closes, crashes or is ended. To keep Windows' pop-ups, switch off *Bubble Bar shows notifications* in the settings.
+
+A notification you can type a reply into opens its app instead.
+
 ## Settings
 
 Right-click an empty part of the bar and choose *Bubble Bar settings*, or type "bubble" in the Start menu. Every change shows on the bar at once.
@@ -63,8 +77,8 @@ Right-click an empty part of the bar and choose *Bubble Bar settings*, or type "
 |---|---|
 | Glass | Automatic, dark or light; eight tints, one of them your Windows accent colour; see-through to solid; four sets of ring colours |
 | Shape | Left, centre or right; square to round corners; space between pills; app icon size |
-| Buttons | Show or hide Search, Task View, PC usage, Tide, Weather, Date and Bell |
-| Behaviour | Calm, water or jelly bubbles; whose usage Tide shows; growing icons; the Windows key; opening at sign-in |
+| Buttons | Show or hide Search, Task View, File Explorer, PC usage, Tide, Weather, Date and Bell |
+| Behaviour | Calm, water or jelly bubbles; whose usage Tide shows; growing icons; the Windows key; notifications; opening at sign-in |
 
 *Back to defaults* can be undone until you change something else. The page also works with Tab, the arrow keys, Space and Esc.
 
@@ -89,7 +103,7 @@ Readings older than 30 minutes are dimmed. Once a limit has started again, its f
 | Keys | |
 |---|---|
 | Windows key | Start menu |
-| Win+S | Start menu, ready to search |
+| Win+S | Search |
 | Win+1 to 9 | Open or switch to that app |
 | Win+T, Win+B | Move along the apps, or the tray |
 
@@ -101,10 +115,10 @@ Other Windows shortcuts are left alone.
 - Recent files in an app's right-click menu
 - Media buttons in previews, and showing a window full size when you point at its preview
 - Dropping a file on an app icon
-- An unread dot or Do Not Disturb sign on the bell
+- A Do Not Disturb sign on the bell
 - Signs for microphone or location in use, and for Chinese or English typing mode
 - Names for screen readers
-- File results inside search; it opens Windows' file search instead
+- Searching for words inside files
 
 While a program running as administrator is in front, the Windows key may open the original Start menu.
 
