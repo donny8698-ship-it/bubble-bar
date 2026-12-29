@@ -27,6 +27,15 @@ To bring it back by hand:
 
 If that ever fails, restart *Windows Explorer* from Task Manager (Ctrl+Shift+Esc), or sign out and in.
 
+## Download
+
+1. Get `bubble-bar-0.2.0-windows-x64.zip` from [Releases](https://github.com/donny8698-ship-it/bubble-bar/releases/latest) and extract it to a folder of its own that you will keep.
+2. Run `bubble-bar.exe`. Nothing is installed; to remove it, close Bubble Bar and delete the folder and `%USERPROFILE%\.bubble-bar`.
+
+The programs are not signed, so Windows may say it protected your PC. *More info*, then *Run anyway*, starts it; if you would rather not, build it yourself as below. The release page lists the zip's SHA-256.
+
+Before you delete or move the folder, press *Disconnect* if you connected Claude or Gemini, and switch off opening at sign-in if you switched it on.
+
 ## Build and run
 
 You need [Rust](https://rustup.rs) and Microsoft's C++ build tools.
