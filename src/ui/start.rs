@@ -53,6 +53,8 @@ pub struct Start {
     /// The first half of a character that arrives in two.
     half: u16,
     blink: Instant,
+    /// Which half of its blinking the caret was last drawn in.
+    half_drawn: u128,
     hover: Option<Spot>,
     pick: Option<Spot>,
     held: Option<Spot>,
@@ -64,7 +66,7 @@ impl Start {
     pub fn new(st: &State, screen: Screen, lift: f32) -> Result<Self> {
         let (at, size, h) = Self::spot(&screen, 12.0, lift);
         let glass = Glass::new(&st.g, POP, w!("Start"), at, size, screen.scale, WINDOW_EX_STYLE(0))?;
-        let s = Self { glass, screen, lift, h, open: false, show: Spring::new(0.0, 7.5, 0.95), view: View::Home, slide: (Instant::now(), 0.0), rows: vec![], long: 0.0, scroll: Spring::new(0.0, 3.4, 0.98), unfolded: HashSet::new(), edit: Edit::default(), half: 0, blink: Instant::now(), hover: None, pick: None, held: None, dirty: true, shown_at: Instant::now() };
+        let s = Self { glass, screen, lift, h, open: false, show: Spring::new(0.0, 7.5, 0.95), view: View::Home, slide: (Instant::now(), 0.0), rows: vec![], long: 0.0, scroll: Spring::new(0.0, 3.4, 0.98), unfolded: HashSet::new(), edit: Edit::default(), half: 0, blink: Instant::now(), half_drawn: 0, hover: None, pick: None, held: None, dirty: true, shown_at: Instant::now() };
         s.outline();
         Ok(s)
     }
@@ -205,6 +207,7 @@ impl Start {
 
     pub fn draw(&mut self, st: &State, dt: f32) -> Result<bool> {
         let t = &st.theme;
+        self.half_drawn = self.blink.elapsed().as_millis() / 530;
         if !st.look.motion { let x = self.show.target; self.show.snap(x); let y = self.scroll.target; self.scroll.snap(y) }
         let mut moving = self.show.step(dt) | self.scroll.step(dt);
         let k = self.show.pos.clamp(0.0, 1.0);
@@ -311,10 +314,12 @@ impl Start {
                 d.icon("\u{E76C}", power.1, 11.0, t.ink);
             });
         })?;
-        self.dirty = false;
+        // still on its way: the next turn of the loop has to carry on by itself
+        self.dirty = moving;
         Ok(moving)
     }
     /// When the caret next needs drawing.
+    pub fn blinked(&self) -> bool { self.open && self.blink.elapsed().as_millis() / 530 != self.half_drawn }
     pub fn next_blink(&self) -> u32 { 530 - (self.blink.elapsed().as_millis() % 530) as u32 }
 
     fn at(&self, x: f32, y: f32) -> Option<Spot> {

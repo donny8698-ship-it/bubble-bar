@@ -5,13 +5,13 @@ A glass taskbar for Windows 11 with a Windows 7 style Start menu and small usage
 - **Floating glass pills**, grouped in the centre, with live blur behind them.
 - **A Start menu that lists everything.** Pinned and recent apps first, then *All Programs* with every app and its folders, A to Z. Start typing to search.
 - **Launch bubble.** Start, Search, Task View and File Explorer together in one pill.
-- **Search.** Finds files, folders and apps by name as you type, in a window laid out like a file browser, with mist over the rest of the screen.
+- **Search.** Finds files, folders and apps by name as you type, in a window laid out like a file browser, with the rest of the screen dimmed behind it. Right-click a result for more.
 - **Gauges.** A small dashboard for processor, memory and drive C:, and for how much of your Claude, ChatGPT or Gemini limit is used. Click for full dials. It shows a dash when a figure cannot really be read; it never guesses.
 - **Notifications and widgets.** Notifications arrive as glass cards and wait behind the bell. The weather button opens weather, what is playing, a calendar and your usage.
 - **Make it yours.** A settings page for colour, shape, buttons and movement, with the real bar as the preview.
 - **Windows' own panels.** Quick settings and Task View are opened, not replaced.
 
-It uses no internet connection, needs no administrator rights, and changes no Windows files.
+Bubble Bar itself uses no internet connection (Codex does, once you connect ChatGPT), needs no administrator rights, and changes no Windows files.
 
 > **Early version.** It has been tested on one Windows 11 PC, at 100% scaling only. It relies on parts of Windows that Microsoft does not document, so a Windows update may break it. Read *Getting your taskbar back* first.
 
@@ -84,19 +84,17 @@ Right-click an empty part of the bar and choose *Bubble Bar settings*, or type "
 
 ## Tide: where the figures come from
 
-| | Source | What you need to do |
+Click the two circles, choose Claude, ChatGPT or Gemini, and press the blue button. You sign in to the company's own program, never to Bubble Bar.
+
+| | Comes from | What the button does |
 |---|---|---|
-| Claude | Claude Code's [status line](https://code.claude.com/docs/en/statusline) | Set `bubble-tide` as the status line. Works when Claude Code runs in a terminal; the desktop app did not run it when tested. |
-| ChatGPT | The session files Codex keeps in `%USERPROFILE%\.codex` | Nothing. Updates when you use Codex. |
-| Gemini | Google Antigravity's status line | Set `bubble-tide` as its status line. Tested with sample data only. |
+| ChatGPT | [Codex](https://learn.chatgpt.com/docs/app-server) | Runs Codex's own sign-in, which opens OpenAI's page in your browser. Bubble Bar then asks Codex for your limits every five minutes. |
+| Claude | Claude Code's [status line](https://code.claude.com/docs/en/statusline) | Adds `bubble-tide` as the status line and opens Claude Code, where you sign in. The figures change only while Claude Code runs in a terminal, not in the desktop app. |
+| Gemini | Google Antigravity's [status line](https://antigravity.google/docs/cli/statusline) | The same, for Antigravity. Tested with sample data only. |
 
-For Claude Code, add this to `%USERPROFILE%\.claude\settings.json`, with your own path:
+Each needs that company's program on your PC. The button adds one line, `statusLine`, to `%USERPROFILE%\.claude\settings.json` or `%USERPROFILE%\.gemini\antigravity-cli\settings.json`. A status line you already have is left alone, and *Disconnect* takes ours out again.
 
-```json
-"statusLine": { "type": "command", "command": "C:/path/to/bubble-tide.exe" }
-```
-
-Readings older than 30 minutes are dimmed. Once a limit has started again, its figure becomes a dash until the next reading. Sign-in details are never read.
+Some ChatGPT plans have one limit for the month instead of the 5-hour and weekly ones; it is then shown in their place. Readings older than 30 minutes are dimmed. Once a limit has started again, its figure becomes a dash until the next reading. Bubble Bar never reads or keeps a password or a sign-in.
 
 ## Keyboard
 

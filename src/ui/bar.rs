@@ -88,8 +88,7 @@ impl Bar {
         let mut launch = vec![Hit::Start];
         for (s, h) in [(Switch::Search, Hit::Search), (Switch::Tasks, Hit::TaskView), (Switch::Files, Hit::App(EXPLORER.into()))] { if p.on(s) { launch.push(h) } }
         let (pc, tide) = (main && p.on(Switch::Pc), main && p.on(Switch::Tide));
-        let bars = if pc { gauges::BARS } else { 0.0 };
-        let l = layout::layout(self.glass.w, st.groups.len(), Widths { launch: 2.0 * ENDS + LAUNCH * launch.len() as f32, dash: gauges::CELL * (pc as u32 + tide as u32) as f32 + bars, bars, weather: if !p.on(Switch::Weather) { 0.0 } else { temp.as_ref().filter(|s| !s.is_empty()).map_or(H, |s| 2.0 * PAD + 40.0 + tw(s, false)) }, tray, date: if p.on(Switch::Date) { date } else { 0.0 }, bell: p.on(Switch::Bell), gap: p.level(Level::Gap), pitch, place: p.choice(Choice::Place) });
+        let l = layout::layout(self.glass.w, st.groups.len(), Widths { launch: 2.0 * ENDS + LAUNCH * launch.len() as f32, dash: gauges::CELL * (pc as u32 + tide as u32) as f32, weather: if !p.on(Switch::Weather) { 0.0 } else { temp.as_ref().filter(|s| !s.is_empty()).map_or(H, |s| 2.0 * PAD + 40.0 + tw(s, false)) }, tray, date: if p.on(Switch::Date) { date } else { 0.0 }, bell: p.on(Switch::Bell), gap: p.level(Level::Gap), pitch, place: p.choice(Choice::Place) });
 
         // glide to new places
         let mut moving = false;
@@ -194,7 +193,7 @@ impl Bar {
                         if st.is_front(a) { d.fill(Rect::new(mx - 8.0, r.y + r.h - 5.0, 16.0, 3.0), 1.5, t.accent) }
                         else if !a.wins.is_empty() { d.fill(Rect::new(mx - 2.0, r.y + r.h - 5.0, 4.0, 3.0), 1.5, dim) }
                     }
-                    Hit::Dash => gauges::small(d, st, *r, pc, tide, l.bars),
+                    Hit::Dash => gauges::small(d, st, *r, pc, tide),
                     Hit::Weather => {
                         if r.w <= H { d.icon("\u{E80A}", *r, 15.0, ink); continue }
                         d.icon(weather_glyph(st.shell.weather.as_deref().unwrap_or("")), Rect::new(r.x + PAD + 8.0, r.y, 16.0, r.h), 16.0, ink);
@@ -310,7 +309,8 @@ impl Bar {
                 let p = st.provider();
                 let r = st.tide[p as usize];
                 let at = r.map_or(0, |r| r.read_at);
-                format!("CPU {:.0}%   RAM {:.0}%   C: {:.0}%\n{}   {}   {}", st.load.cpu, st.load.mem(), st.load.disk(), p.name(), pct("5-hour", r.and_then(|r| r.short), at), pct("Weekly", r.and_then(|r| r.week), at))
+                let [a, b] = crate::core::tide::pair(r);
+                format!("CPU {:.0}%   RAM {:.0}%   C: {:.0}%\n{}   {}   {}", st.load.cpu, st.load.mem(), st.load.disk(), p.name(), pct(a.0, a.1, at), pct(b.0, b.1, at))
             }
             Hit::Weather => st.shell.weather.clone().filter(|w| !w.is_empty()).unwrap_or_else(|| "Widgets".into()),
             Hit::Hidden => "Hidden icons".into(),

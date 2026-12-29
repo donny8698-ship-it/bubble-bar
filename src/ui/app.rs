@@ -1,7 +1,7 @@
 //! Runs everything: collects news from the background threads, handles events one at a time,
 //! and draws only what has changed.
 use super::{bar::{Bar, Hit}, bubble::{Bubble, Kind}, cards::Cards, custom::Custom, find::Find, menu::*, preview::*, start::Start, state::*, *};
-use crate::{core::{prefs::Switch, tide::{Provider, Reading}}, win::{apps::{self, App as Program}, files, keys, media, meters::{self, Meter}, notes::{self, Press}, shell, status::{self, Screen}, taskbar, tidefiles, tray, util::*, watch, windows as wins}};
+use crate::{core::{prefs::Switch, tide::{Provider, Reading}}, win::{apps::{self, App as Program}, connect, files, keys, media, meters::{self, Meter}, notes::{self, Press}, shell, status::{self, Screen}, taskbar, tidefiles, tray, util::*, watch, windows as wins}};
 use std::{sync::atomic::Ordering::Relaxed, sync::mpsc::{Receiver, Sender, channel}, time::{Duration, Instant}};
 use windows::Win32::{Graphics::DirectComposition::DCompositionWaitForCompositorClock, System::{Com::*, Threading::*}};
 
@@ -34,6 +34,7 @@ struct App {
     custom: Option<Custom>,
     find: Option<Find>,
     files: (Sender<(u64, crate::core::names::Query)>, Receiver<files::Hits>),
+    links: (std::sync::mpsc::Sender<connect::Ask>, std::sync::mpsc::Receiver<[connect::Link; 3]>),
     menu: Option<Menu>,
     preview: Option<Preview>,
     tip: Option<Tip>,
@@ -104,12 +105,13 @@ pub fn run(opt: Options) -> Result<()> {
     let cards = Cards::new(&st, screens[0], lift)?;
     let (tm, media_rx) = channel();
     let (tf, files_rx) = channel();
+    let (tl, links_rx) = channel();
     if !opt.beside {
         tray::start(tt, wake);
         keys::start(tk, wake);
     }
     let mut a = App {
-        opt, st, bars, start, bubble: None, cards, live: vec![], pressed: vec![], listing: false, custom: None, find: None, files: (files::start(tf, wake), files_rx), menu: None, preview: None, tip: None, meter, volume: Default::default(), rested: None, left: None, last_popup: None,
+        opt, st, bars, start, bubble: None, cards, live: vec![], pressed: vec![], listing: false, custom: None, find: None, files: (files::start(tf, wake), files_rx), links: (connect::start(tl, wake), links_rx), menu: None, preview: None, tip: None, meter, volume: Default::default(), rested: None, left: None, last_popup: None,
         windows, tray: tray_rx, shell: shell_rx, ask, notes: None, looked: now(), unseen: false, media: (media::start(tm, wake), media_rx), watching: false, keys: keys_rx, news, tell, wake, second: Instant::now(), apps_due: None, apps_read: Instant::now(), top_due: None, wants: None, rebuild: false, quit: false, frames: 0, slow: vec![], gaps: vec![], turns: 0, shown: (None, vec![]), spent: [Duration::ZERO; 3], parts: String::new(), places: String::new(),
     };
     keys::MENU.store(a.st.prefs.on(Switch::Keys), Relaxed);
@@ -311,6 +313,13 @@ impl App {
             if self.opt.seconds.is_some() { println!("files: {} found, {} shown, {:.1} ms", h.total, h.list.len(), h.ms) }
             if let Some(a) = self.find.as_mut().and_then(|f| f.hits(h, &self.st)) { self.act(a, None) }
         }
+        while let Ok(l) = self.links.1.try_recv() {
+            self.st.links = l;
+            self.fit_bubble();
+            // what was just read, without waiting for the next look at the files
+            let (t, w) = (self.tell.clone(), self.wake);
+            std::thread::spawn(move || { let _ = t.send(News::Tide(Provider::ALL.map(tidefiles::read))); w.now() });
+        }
         while let Ok(n) = self.news.try_recv() {
             bars = true;
             match n {
@@ -434,8 +443,8 @@ impl App {
             if b.dirty && !b.away { let m = b.draw(&self.st, dt)?; b.dirty = m; moving |= m }
         }
         lap("bars");
-        if self.start.dirty || (self.start.open && self.start.next_blink() >= 520) { let m = self.start.draw(&self.st, dt)?; self.start.dirty = m; moving |= m }
-        if let Some(f) = &mut self.find && (f.dirty || f.open && f.next_blink() >= 520) { moving |= f.draw(&self.st, dt)? }
+        if self.start.dirty || self.start.blinked() { let m = self.start.draw(&self.st, dt)?; self.start.dirty = m; moving |= m }
+        if let Some(f) = &mut self.find && (f.dirty || f.blinked()) { moving |= f.draw(&self.st, dt)? }
         if self.listing != self.list_open() { self.set_cards() }
         lap("start");
         if self.bubble.as_ref().is_some_and(|b| b.over(calm)) { self.bubble = None }
@@ -485,10 +494,10 @@ impl App {
             if let Some(a) = b.event(&e, &self.st) { self.act(a, None) }
             return;
         }
-        if let Some(f) = self.find.as_mut().filter(|f| f.id() == e.hwnd || f.mist_id() == e.hwnd) {
-            // a click on the mist, or on another window, ends the search
-            let gone = e.msg == WM_CLOSE || f.id() == e.hwnd && e.msg == WM_ACTIVATE && e.w & 0xffff == 0 || f.mist_id() == e.hwnd && matches!(e.msg, WM_LBUTTONDOWN | WM_RBUTTONDOWN);
-            if gone { f.hide(); return }
+        if let Some(f) = self.find.as_mut().filter(|f| f.id() == e.hwnd || f.veil_id() == e.hwnd) {
+            // a click beside it, or on another window, ends the search
+            let gone = e.msg == WM_CLOSE || f.id() == e.hwnd && e.msg == WM_ACTIVATE && e.w & 0xffff == 0 || f.veil_id() == e.hwnd && matches!(e.msg, WM_LBUTTONDOWN | WM_RBUTTONDOWN);
+            if gone { if self.menu.as_ref().is_none_or(|m| e.msg != WM_ACTIVATE || m.id() != e.l) { f.hide() } return }
             if f.id() == e.hwnd && let Some(a) = f.event(&e, &self.st) { self.act(a, None) }
             return;
         }
@@ -496,8 +505,8 @@ impl App {
         if self.menu.as_ref().is_some_and(|m| m.id() == e.hwnd) {
             if e.msg == WM_CLOSE || e.msg == WM_ACTIVATE && e.w & 0xffff == 0 {
                 let child = self.menu.take().is_some_and(|m| m.child);
-                // a menu opened from Start hands the keyboard back, unless something else took it
-                if child && e.l != self.start.id() { self.start.hide() }
+                // a menu over a panel hands the keyboard back, unless something else took it
+                if child && e.l != self.parent().0.0 as isize { self.start.hide(); if let Some(f) = &mut self.find { f.hide() } }
                 self.note_closed(Hit::Hidden);
                 return;
             }
@@ -619,7 +628,7 @@ impl App {
                 self.close();
                 if was { return }
                 match k {
-                    Kind::Gauges => self.find_top(),
+                    Kind::Gauges => { self.find_top(); let _ = self.links.0.send(connect::Ask::Look); }
                     Kind::Notes => { self.tell_notes(notes::Ask::List); self.looked = now(); self.st.unread = 0; self.redraw() }
                     Kind::Widgets => {}
                 }
@@ -679,15 +688,24 @@ impl App {
                 if from_start {
                     let mut c = POINT::default();
                     unsafe { let _ = GetCursorPos(&mut c); }
-                    let s = self.start.screen();
-                    let h = v.iter().map(|i| if *i == Item::Line { 11.0 } else { 34.0 }).sum::<f32>() + 12.0;
-                    let p = Place { x: (c.x - s.all.left) as f32 / s.scale + 90.0, bottom: (c.y - s.all.top) as f32 / s.scale + h };
-                    self.open_menu(Body::List(v), s, p, true);
+                    let s = self.parent().1;
+                    self.act(Act::MenuAt(v, ((c.x - s.all.left) as f32 / s.scale, (c.y - s.all.top) as f32 / s.scale)), bar)
                 } else {
                     let (s, p) = self.above_bar(here, self.bars[here].anchor(&Hit::App(id)));
                     self.open_menu(Body::List(v), s, p, false);
                 }
             }
+            Act::MenuAt(v, (x, y)) => {
+                let s = self.parent().1;
+                let h = v.iter().map(Item::h).sum::<f32>() + 12.0;
+                // upwards when there is no room below
+                let room = (s.all.bottom - s.all.top) as f32 / s.scale - FOOT;
+                self.open_menu(Body::List(v), s, Place { x: x + 90.0, bottom: if y + h > room { y } else { y + h } }, true);
+            }
+            Act::File(FileDo::Copy, f) => { self.menu = None; files::copy_file(&f); if let Some(x) = &mut self.find { x.say("Copied. Paste it where you want it.") } self.back() }
+            Act::File(FileDo::CopyPath, f) => { self.menu = None; files::copy_text(&f); if let Some(x) = &mut self.find { x.say("Path copied") } self.back() }
+            Act::File(w, f) => { self.close(); match w { FileDo::With => files::open_with(&f), FileDo::Bin => files::bin(&f), _ => files::properties(&f) } }
+            Act::Field(w) => { self.menu = None; if let Some(f) = &mut self.find { f.edit(w, &self.st) } self.back() }
             Act::BarMenu => {
                 let mut c = POINT::default();
                 unsafe { let _ = GetCursorPos(&mut c); }
@@ -707,10 +725,10 @@ impl App {
             Act::RunBox => { self.close(); shell::win_plus(VK_R) }
             Act::FindFiles(q) => { self.close(); self.open_find(&q) }
             Act::Reveal(f) => { self.close(); files::reveal(&f) }
-            Act::Pin(id) => { self.menu = None; self.st.pin(&id, true); self.redraw() }
-            Act::Unpin(id) => { self.menu = None; self.st.pin(&id, false); self.redraw() }
-            Act::StartPin(id) => { self.menu = None; self.st.start_pin(&id, true); self.back_to_start() }
-            Act::StartUnpin(id) => { self.menu = None; self.st.start_pin(&id, false); self.back_to_start() }
+            Act::Pin(id) => { self.menu = None; self.st.pin(&id, true); self.redraw(); self.back() }
+            Act::Unpin(id) => { self.menu = None; self.st.pin(&id, false); self.redraw(); self.back() }
+            Act::StartPin(id) => { self.menu = None; self.st.start_pin(&id, true); self.back() }
+            Act::StartUnpin(id) => { self.menu = None; self.st.start_pin(&id, false); self.back() }
             Act::Move(id, to) => { self.st.move_app(&id, to); self.redraw() }
             Act::Window(h) => { self.close(); wins::show(h) }
             Act::CloseWindow(h) => wins::close(h),
@@ -718,7 +736,7 @@ impl App {
             Act::Volume(v) => { self.volume.nudge(v); self.st.volume = self.volume.get(); self.redraw() }
             Act::Mute => { self.volume.mute(); self.st.volume = self.volume.get(); self.redraw() }
             Act::Power(p) => { self.close(); power(p, self.opt.dry) }
-            Act::CloseMenu => { if self.menu.as_ref().is_some_and(|m| m.child) { self.menu = None; self.give_keys(self.start.glass.hwnd) } else { self.close() } }
+            Act::CloseMenu => { if self.menu.as_ref().is_some_and(|m| m.child) { self.menu = None; let h = self.parent().0; self.give_keys(h) } else { self.close() } }
             Act::Quit => self.quit = true,
             Act::Custom => {
                 self.close();
@@ -741,6 +759,7 @@ impl App {
                 self.start.dirty = true;
                 if let Some(c) = &mut self.custom { c.dirty = true }
             }
+            Act::Tide(a) => { let _ = self.links.0.send(a); }
             Act::Source(p) => { self.st.choose(p); self.redraw(); if let Some(c) = &mut self.custom { c.dirty = true } }
         }
     }
@@ -757,7 +776,13 @@ impl App {
     }
     /// How long something took to appear, printed in timed test runs.
     fn clocked(&self, what: &str, since: Instant) { if self.opt.seconds.is_some() { println!("{what}: {:.1} ms", since.elapsed().as_secs_f32() * 1000.0) } }
-    fn back_to_start(&mut self) { if self.start.open { self.start.refresh(&self.st); self.give_keys(self.start.glass.hwnd) } }
+    /// The panel a menu was opened over, and its screen.
+    fn parent(&self) -> (HWND, Screen) { match self.find.as_ref().filter(|f| f.open) { Some(f) => (f.glass.hwnd, f.screen()), None => (self.start.glass.hwnd, self.start.screen()) } }
+    fn back(&mut self) {
+        if self.start.open { self.start.refresh(&self.st) } else if self.find.as_ref().is_none_or(|f| !f.open) { return }
+        let h = self.parent().0;
+        self.give_keys(h);
+    }
 
     fn press_app(&mut self, id: &str, how: How, bar: usize) {
         let Some(g) = self.st.group(id).cloned() else { return };

@@ -1,5 +1,5 @@
 //! Tide: how much of each AI plan's limits is used, and when they reset.
-//! Everything comes from files already on this PC. Nothing here goes online or reads a sign-in.
+//! These are the figures the companies' own programs hand over. Nothing here goes online or reads a sign-in.
 use serde_json::{Value, json};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -16,7 +16,17 @@ pub struct Limit { pub used: f32, pub resets_at: Option<i64> }
 
 /// One reading. Times are Unix seconds.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Reading { pub read_at: i64, pub short: Option<Limit>, pub week: Option<Limit> }
+pub struct Reading { pub read_at: i64, pub short: Option<Limit>, pub week: Option<Limit>, /** The longer limit is for a month, as on some plans, not a week. */ pub month: bool }
+impl Reading { pub fn long(self) -> &'static str { if self.month { "Monthly" } else { "Weekly" } } }
+/// The two limits with their names, the one to show largest first.
+pub fn pair(r: Option<Reading>) -> [(&'static str, Option<Limit>); 2] {
+    match r {
+        // a plan with nothing but a limit for the month
+        Some(r) if r.month && r.short.is_none() => [(r.long(), r.week), ("5-hour", None)],
+        Some(r) => [("5-hour", r.short), (r.long(), r.week)],
+        None => [("5-hour", None), ("Weekly", None)],
+    }
+}
 
 /// What may honestly be shown for a limit right now.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -49,7 +59,7 @@ fn percent(v: Option<&Value>) -> Option<f32> {
     (p.is_finite() && p >= 0.0).then(|| p.min(100.0) as f32)
 }
 fn reading(read_at: i64, short: Option<Limit>, week: Option<Limit>) -> Option<Reading> {
-    (short.is_some() || week.is_some()).then_some(Reading { read_at, short, week })
+    (short.is_some() || week.is_some()).then_some(Reading { read_at, short, week, month: false })
 }
 
 /// Claude Code's status line input (documented at code.claude.com/docs/en/statusline).
@@ -70,14 +80,24 @@ pub fn parse_codex_line(line: &str) -> Option<Reading> {
     // other meters (single models, credits) share the format
     if r.get("limit_id").and_then(Value::as_str).is_some_and(|i| i != "codex") { return None }
     let at = unix(v.get("timestamp")?.as_str()?)?;
-    let (mut short, mut week) = (None, None);
+    windows(r, ["used_percent", "window_minutes", "resets_at"], at)
+}
+/// What `codex app-server` answers to `account/rateLimits/read` (documented at learn.chatgpt.com/docs/app-server).
+pub fn parse_codex_limits(result: &Value, now: i64) -> Option<Reading> {
+    let r = result.pointer("/rateLimitsByLimitId/codex").or_else(|| result.get("rateLimits"))?;
+    windows(r, ["usedPercent", "windowDurationMins", "resetsAt"], now)
+}
+fn windows(r: &Value, names: [&str; 3], at: i64) -> Option<Reading> {
+    let (mut short, mut week, mut month) = (None, None, None);
     for k in ["primary", "secondary"] {
         let Some(w) = r.get(k) else { continue };
-        let Some(used) = percent(w.get("used_percent")) else { continue };
-        let l = Some(Limit { used, resets_at: w.get("resets_at").and_then(Value::as_i64) });
-        match w.get("window_minutes").and_then(Value::as_i64) { Some(300) => short = l, Some(10080) => week = l, _ => {} }
+        let Some(used) = percent(w.get(names[0])) else { continue };
+        let l = Some(Limit { used, resets_at: w.get(names[2]).and_then(Value::as_i64) });
+        match w.get(names[1]).and_then(Value::as_i64) { Some(300) => short = l, Some(10080) => week = l, Some(m) if (28 * 1440..=31 * 1440).contains(&m) => month = l, _ => {} }
     }
-    reading(at, short, week)
+    // of two long limits the nearer one matters first
+    let long = week.is_none() && month.is_some();
+    reading(at, short, week.or(month)).map(|r| Reading { month: long, ..r })
 }
 
 /// Google Antigravity's status line input (documented at antigravity.google/docs/cli/statusline).
@@ -99,13 +119,13 @@ pub fn parse_antigravity(text: &str, now: i64) -> Option<Reading> {
 /// The small file `bubble-tide` leaves for the bar.
 pub fn save(r: &Reading) -> String {
     let one = |l: Option<Limit>| l.map(|l| json!({"used": l.used, "resets_at": l.resets_at}));
-    json!({"v": 1, "read_at": r.read_at, "short": one(r.short), "week": one(r.week)}).to_string()
+    json!({"v": 1, "read_at": r.read_at, "short": one(r.short), "week": one(r.week), "month": r.month}).to_string()
 }
 pub fn load(text: &str) -> Option<Reading> {
     let v: Value = serde_json::from_str(text).ok()?;
     if v.get("v")?.as_i64()? != 1 { return None }
     let one = |k: &str| Some(Limit { used: percent(v.get(k)?.get("used"))?, resets_at: v.get(k)?.get("resets_at").and_then(Value::as_i64) });
-    reading(v.get("read_at")?.as_i64()?, one("short"), one("week"))
+    reading(v.get("read_at")?.as_i64()?, one("short"), one("week")).map(|r| Reading { month: v.get("month").and_then(Value::as_bool) == Some(true), ..r })
 }
 
 /// "2026-12-19T02:06:43.416Z" (or with an offset) to Unix seconds.
@@ -201,8 +221,13 @@ mod tests {
     }
     #[test]
     fn save_and_load_agree() {
-        let r = Reading { read_at: T, short: Some(Limit { used: 3.0, resets_at: Some(T + 9) }), week: None };
+        let r = Reading { read_at: T, short: Some(Limit { used: 3.0, resets_at: Some(T + 9) }), week: None, month: false };
         assert_eq!(load(&save(&r)), Some(r));
+        let m = parse_codex_limits(&json!({"rateLimits": {"primary": {"usedPercent": 7, "windowDurationMins": 43200, "resetsAt": T + 9}, "secondary": null}}), T).unwrap();
+        assert_eq!((m.short, m.week.unwrap().used, m.month, m.long()), (None, 7.0, true, "Monthly"));
+        assert_eq!(pair(Some(m)), [("Monthly", m.week), ("5-hour", None)]);
+        assert_eq!(pair(Some(r))[0], ("5-hour", r.short));
+        assert_eq!(load(&save(&m)), Some(m));
         assert!(load(r#"{"v":2,"read_at":1,"week":{"used":1}}"#).is_none());
     }
     #[test]

@@ -9,7 +9,7 @@ pub enum Pic { None, Glyph(&'static str), App(String, String, isize) }
 pub enum Item { Do { text: String, pic: Pic, act: Act }, Line, Head(String) }
 impl Item {
     pub fn new(text: &str, glyph: &'static str, act: Act) -> Self { Item::Do { text: text.into(), pic: if glyph.is_empty() { Pic::None } else { Pic::Glyph(glyph) }, act } }
-    fn h(&self) -> f32 { match self { Item::Do { .. } => 34.0, Item::Line => 11.0, Item::Head(_) => 28.0 } }
+    pub fn h(&self) -> f32 { match self { Item::Do { .. } => 34.0, Item::Line => 11.0, Item::Head(_) => 28.0 } }
 }
 
 pub enum Body { List(Vec<Item>), Icons }
@@ -21,7 +21,7 @@ pub struct Menu {
     born: Instant,
     on: Option<usize>,
     pub dirty: bool,
-    /// Opened from the Start menu, which stays open behind it.
+    /// Opened from Start or the search, which stays open behind it.
     pub child: bool,
 }
 const M: f32 = 14.0;

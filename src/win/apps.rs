@@ -71,7 +71,7 @@ pub enum How { Normal, Admin }
 pub fn task_manager() -> String { format!("{}\\System32\\Taskmgr.exe", std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".into())) }
 /// Anything that is not a path or a link is an app id.
 fn full(t: &str) -> String {
-    if t.contains(":\\") || t.starts_with("\\\\") || ["shell:", "ms-", "::"].iter().any(|p| t.starts_with(p)) { t.into() } else { format!("shell:AppsFolder\\{t}") }
+    if t.contains(":\\") || t.starts_with("\\\\") || ["shell:", "ms-", "::", "https://"].iter().any(|p| t.starts_with(p)) { t.into() } else { format!("shell:AppsFolder\\{t}") }
 }
 
 /// Opens an app id, file, folder or settings link. Runs on its own thread: the shell can be slow.
@@ -95,7 +95,7 @@ mod tests {
     use super::*;
     #[test]
     fn links_and_files_are_not_taken_for_apps() {
-        for t in ["ms-settings:display", "shell:Downloads", "::{20D04FE0}", "C:\\x\\y.exe", "\\\\server\\x.exe"] { assert_eq!(full(t), t) }
+        for t in ["https://x.y/z", "ms-settings:display", "shell:Downloads", "::{20D04FE0}", "C:\\x\\y.exe", "\\\\server\\x.exe"] { assert_eq!(full(t), t) }
         assert_eq!(full("Chrome"), "shell:AppsFolder\\Chrome");
         assert!(std::path::Path::new(&task_manager()).exists() && full(&task_manager()) == task_manager());
     }

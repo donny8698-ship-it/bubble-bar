@@ -1,5 +1,6 @@
 //! Everything the windows show, kept in one place.
 use crate::{
+    win::connect::Link,
     core::{prefs::{Choice, Level, Prefs, Switch}, search, tide::{self, Provider, Reading}, tree::{self, Node}},
     win::{apps::App, glass::*, icons::{self, Image}, media::Playing, meters::{self, Load}, notes::Note, recent, shell, status::*, tray, util::*, windows::Win},
 };
@@ -100,6 +101,7 @@ pub struct State {
     pub cpu: (String, u32),
     pub top: Vec<(String, u64)>,
     pub tide: [Option<Reading>; 3],
+    pub links: [Link; 3],
     pick: Option<Provider>,
     pub tray: Vec<TrayIcon>,
     pub shell: shell::Read,
@@ -150,7 +152,7 @@ impl State {
         Ok(Self {
             g: Gfx::new()?, theme: theme(look, &prefs), look, prefs, images: Images::new(wake), groups: vec![], files: explorer("File Explorer"), notes: vec![], notes_ok: None, unread: 0, media: None, art: None, week: board::week(), order: pins.clone().unwrap_or_default(), fresh: pins.is_none(),
             start_pins: list("start_pins").unwrap_or_default(), pins: pins.unwrap_or_default(), wins: vec![], flashing: vec![], front: 0,
-            load: Load::default(), cpu: meters::processor(), top: vec![], tide: [None; 3],
+            load: Load::default(), cpu: meters::processor(), top: vec![], tide: [None; 3], links: Default::default(),
             pick: s.get("tide").and_then(Value::as_str).and_then(|k| Provider::ALL.into_iter().find(|p| p.key() == k)),
             tray: vec![], shell: Default::default(), clock: clock(), language: language(), volume: None, net: Net::Unknown, battery: battery(),
             apps: vec![], by_id: HashMap::new(), by_path: HashMap::new(), tree: vec![], used: vec![], keep, pin_files,

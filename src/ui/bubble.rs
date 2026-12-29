@@ -20,6 +20,12 @@ impl Say {
         d.text(name, Rect::new(r.x + 8.0, r.y, r.w - 16.0, r.h), 13.0, false, t.ink, Align::Center);
         self.spot(r, name, act);
     }
+    /// The one thing to do next.
+    pub fn main_button(&mut self, d: &Pen, r: Rect, name: &str, act: Act, hover: Option<&Act>) {
+        d.fill(r, r.h / 2.0, if hover == Some(&act) { Color(38, 124, 208, 1.0) } else { Color(23, 105, 184, 1.0) });
+        d.text(name, Rect::new(r.x + 8.0, r.y, r.w - 16.0, r.h), 13.0, true, Color(255, 255, 255, 1.0), Align::Center);
+        self.spot(r, name, act);
+    }
     pub fn round(&mut self, d: &Pen, t: &Theme, r: Rect, glyph: &str, size: f32, name: &str, act: Act, hover: Option<&Act>) {
         if hover == Some(&act) { d.fill(r, r.h / 2.0, t.hover) }
         d.icon(glyph, r, size, t.ink);
@@ -134,7 +140,7 @@ impl Bubble {
         if self.kind == Kind::Gauges {
             let p = st.provider();
             let read = st.tide[p as usize];
-            let short = gauges::figure(read.and_then(|r| r.short), read.map_or(0, |r| r.read_at)).0.unwrap_or(0.0);
+            let short = gauges::figure(crate::core::tide::pair(read)[0].1, read.map_or(0, |r| r.read_at)).0.unwrap_or(0.0);
             for (s, v) in [(&mut self.needles.0, st.load.cpu), (&mut self.needles.1, short)] {
                 if calm { s.snap(v) }
                 // like switching the ignition on: right round, then down to the real figure

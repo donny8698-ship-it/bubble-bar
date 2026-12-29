@@ -1,5 +1,5 @@
-//! Search: apps, settings and every file on the PC, in a window with mist all round it.
-use super::{start::{SETTINGS, clipboard}, state::*, *};
+//! Search: apps, settings and every file on the PC, in a window with the rest of the screen dimmed.
+use super::{menu::Item as Entry, start::{SETTINGS, clipboard}, state::*, *};
 use crate::{core::{anim::Spring, edit::Edit, names::{Only, Query, fold}, search}, win::{files::{self, Found, Hits}, glass::*, status::{self, Screen}, util::now}};
 use std::{cell::RefCell, collections::HashMap, sync::{atomic::Ordering::Relaxed, mpsc::Sender}, time::Instant};
 use windows::Win32::{Graphics::Direct2D::ID2D1Bitmap1, UI::Input::Ime::*};
@@ -9,7 +9,7 @@ enum Item { App(usize), Setting(usize), File(Found) }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Look { Everything, Apps, Documents, Pictures, Videos, Folders, Settings, Desktop, Downloads, Pc }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Spot { Row(usize), Look(Look), List, Icons, Open, Reveal }
+enum Spot { Row(usize), Look(Look), List, Icons, Open, Reveal, Close }
 
 const LOOKS: [(Look, &str, &str); 10] = [
     (Look::Everything, "Everything", "\u{E8A9}"), (Look::Apps, "Apps", "\u{E71D}"), (Look::Documents, "Documents", "\u{E8A5}"), (Look::Pictures, "Pictures", "\u{E8B9}"), (Look::Videos, "Videos", "\u{E714}"), (Look::Folders, "Folders", "\u{E8B7}"), (Look::Settings, "Settings", "\u{E713}"),
@@ -25,11 +25,13 @@ const PEEK: f32 = 232.0;
 const HEAD: f32 = 34.0;
 const ROW: f32 = 36.0;
 const BLUE: Color = Color(23, 105, 184, 1.0);
+/// Windows' own red for a close button.
+const CLOSE: Color = Color(196, 43, 28, 1.0);
 
 pub struct Find {
     pub glass: Glass,
-    mist: Mist,
-    /// What the mist was made for: dark, moving.
+    veil: Veil,
+    /// What the backdrop was made for: dark, moving.
     made: (bool, bool),
     screen: Screen,
     pub open: bool,
@@ -37,6 +39,8 @@ pub struct Find {
     edit: Edit,
     half: u16,
     blink: Instant,
+    /// Which half of its blinking the caret was last drawn in.
+    half_drawn: u128,
     look: Look,
     icons: bool,
     ask: Sender<(u64, Query)>,
@@ -54,6 +58,8 @@ pub struct Find {
     /// The contents as a picture, while the window changes size.
     held: Option<ID2D1Bitmap1>,
     /// Names broken into lines, for the names on screen.
+    /// Said at the foot until something else happens.
+    said: &'static str,
     lines: RefCell<HashMap<(String, u32, bool), Vec<String>>>,
     pub dirty: bool,
 }
@@ -61,32 +67,33 @@ pub struct Find {
 impl Find {
     pub fn new(st: &State, screen: Screen, ask: Sender<(u64, Query)>) -> Result<Self> {
         let r = screen.all;
-        let mist = Mist::new(&st.g, POP, (r.left, r.top), (r.right - r.left, r.bottom - r.top), st.theme.dark, st.look.motion)?;
+        let veil = Veil::new(&st.g, POP, (r.left, r.top), (r.right - r.left, r.bottom - r.top), st.theme.dark, st.look.motion)?;
         let (at, size) = Self::spot(&screen);
         let glass = Glass::new(&st.g, POP, w!("Search"), at, size, screen.scale, WINDOW_EX_STYLE(0))?;
-        let f = Self { glass, mist, made: (st.theme.dark, st.look.motion), screen, open: false, show: Spring::new(0.0, 7.0, 0.95), edit: Edit::default(), half: 0, blink: Instant::now(), look: Look::Everything, icons: false, ask, asked: 0, waiting: false, then: None, rows: vec![], files: vec![], total: 0, sel: 0, scroll: Spring::new(0.0, 3.4, 0.98), hover: None, held: None, lines: Default::default(), dirty: false };
+        let f = Self { glass, veil, made: (st.theme.dark, st.look.motion), screen, open: false, show: Spring::new(0.0, 7.0, 0.95), edit: Edit::default(), half: 0, blink: Instant::now(), half_drawn: 0, look: Look::Everything, icons: false, ask, asked: 0, waiting: false, then: None, rows: vec![], files: vec![], total: 0, sel: 0, scroll: Spring::new(0.0, 3.4, 0.98), hover: None, held: None, said: "", lines: Default::default(), dirty: false };
         super::solid(f.glass.hwnd, f.glass.scale, Some(&[f.panel()]));
         Ok(f)
     }
     fn spot(s: &Screen) -> ((i32, i32), (f32, f32)) {
         let k = s.scale;
         let (sw, sh) = ((s.all.right - s.all.left) as f32 / k, (s.all.bottom - s.all.top) as f32 / k);
-        let (w, h) = ((sw * 0.84).min(900.0).round(), (sh * 0.76).min(560.0).round());
+        let (w, h) = ((sw * 0.9).min(990.0).round(), (sh * 0.82).min(616.0).round());
         let (x, y) = ((sw - w) / 2.0 - M, (sh / 2.0 - 20.0 - h / 2.0).max(8.0) - M);
         ((s.all.left + (x * k).round() as i32, s.all.top + (y * k).round() as i32), (w + 2.0 * M, h + 2.0 * M))
     }
     /// Whether this one still suits the screen and colours.
     pub fn fits(&self, st: &State, s: Screen) -> bool { self.made == (st.theme.dark, st.look.motion) && self.screen == s }
     pub fn id(&self) -> isize { self.glass.hwnd.0 as isize }
-    pub fn mist_id(&self) -> isize { self.mist.hwnd.0 as isize }
+    pub fn veil_id(&self) -> isize { self.veil.hwnd.0 as isize }
     pub fn screen(&self) -> Screen { self.screen }
 
     fn panel(&self) -> Rect { Rect::new(M, M, self.glass.w - 2.0 * M, self.glass.h - 2.0 * M) }
     fn middle(&self) -> Rect { let p = self.panel(); Rect::new(p.x + SIDE, p.y + TOP, p.w - SIDE - PEEK, p.h - TOP - FOOT) }
     /// The scrolling part.
     fn list(&self) -> Rect { let m = self.middle(); if self.icons { m } else { Rect::new(m.x, m.y + HEAD, m.w, m.h - HEAD) } }
-    fn field(&self) -> Rect { let p = self.panel(); Rect::new(p.x + 55.0, p.y, p.w - 55.0 - 104.0, TOP) }
-    fn views(&self) -> [Rect; 2] { let p = self.panel(); [0.0, 32.0].map(|x| Rect::new(p.x + p.w - 20.0 - 66.0 + x, p.y + (TOP - 26.0) / 2.0, 32.0, 26.0)) }
+    fn field(&self) -> Rect { let p = self.panel(); Rect::new(p.x + 55.0, p.y, p.w - 55.0 - 146.0, TOP) }
+    fn close(&self) -> Rect { let p = self.panel(); Rect::new(p.x + p.w - 16.0 - 30.0, p.y + (TOP - 30.0) / 2.0, 30.0, 30.0) }
+    fn views(&self) -> [Rect; 2] { let p = self.panel(); [0.0, 32.0].map(|x| Rect::new(p.x + p.w - 62.0 - 66.0 + x, p.y + (TOP - 26.0) / 2.0, 32.0, 26.0)) }
     fn side(&self) -> Vec<(usize, Rect)> {
         let p = self.panel();
         let y = p.y + TOP + 10.0;
@@ -116,7 +123,7 @@ impl Find {
         self.edit.clear();
         self.edit.insert(text);
         self.look = Look::Everything;
-        (self.hover, self.then, self.sel) = (None, None, 0);
+        (self.hover, self.then, self.sel, self.said) = (None, None, 0, "");
         self.scroll.snap(0.0);
         self.files.clear();
         self.total = 0;
@@ -124,7 +131,7 @@ impl Find {
         self.show.target = 1.0;
         self.show.pos = self.show.pos.max(0.4);
         if !st.look.motion { self.show.snap(1.0) }
-        self.mist.show(true)?;
+        self.veil.show(true)?;
         self.draw(st, 0.0)?;
         self.glass.show(true);
         Ok(())
@@ -136,7 +143,7 @@ impl Find {
         self.show.target = 0.0;
         self.held = None;
         self.dirty = true;
-        let _ = self.mist.show(false);
+        let _ = self.veil.show(false);
     }
 
     /// Asks for what the box and the side list say.
@@ -210,12 +217,13 @@ impl Find {
     }
 
     pub fn draw(&mut self, st: &State, dt: f32) -> Result<bool> {
+        self.half_drawn = self.blink.elapsed().as_millis() / 530;
         if !st.look.motion { let x = self.show.target; self.show.snap(x); let y = self.scroll.target; self.scroll.snap(y) }
         let moving = self.show.step(dt) | self.scroll.step(dt);
         let k = self.show.pos.clamp(0.0, 1.0);
         if !self.open && (k < 0.01 || !moving) {
             self.glass.show(false);
-            self.mist.gone();
+            self.veil.gone();
             self.held = None;
             (self.rows, self.files) = (vec![], vec![]);
             st.images.tidy();
@@ -262,6 +270,9 @@ impl Find {
             if on || self.hover == Some(s) { d.fill(r, 6.0, t.hover.fade(if on { 1.0 } else { 0.5 })) }
             d.icon(glyph, r, 14.0, t.ink);
         }
+        let c = self.close();
+        if self.hover == Some(Spot::Close) { d.fill(c, 9.0, CLOSE) }
+        d.icon("\u{E8BB}", c, 12.0, if self.hover == Some(Spot::Close) { Color(255, 255, 255, 1.0) } else { t.ink });
         line(Rect::new(p.x, p.y + TOP - 1.0, p.w, 1.0));
         // where to look
         let (y, h) = (p.y + TOP, p.h - TOP - FOOT);
@@ -331,6 +342,7 @@ impl Find {
         let n = self.total + self.rows.len() - self.files.len().min(self.rows.len());
         let mut s = if !q.trim().is_empty() { format!("{} found", thousands(n)) } else if self.look == Look::Everything { "Recent files".into() } else { format!("{} item{}", thousands(n), if n == 1 { "" } else { "s" }) };
         if files::LISTING.load(Relaxed) { s.push_str(". Still listing your files, which happens once") }
+        if !self.said.is_empty() { s = self.said.into() }
         d.text(&s, r, 12.0, false, t.dim, Align::Left);
         d.text("Enter opens, Ctrl+Enter shows in folder, Esc closes", r, 12.0, false, t.dim, Align::Right);
     }
@@ -384,9 +396,11 @@ impl Find {
         }
     }
 
+    pub fn blinked(&self) -> bool { self.open && self.blink.elapsed().as_millis() / 530 != self.half_drawn }
     pub fn next_blink(&self) -> u32 { 530 - (self.blink.elapsed().as_millis() % 530) as u32 }
 
     fn at(&self, x: f32, y: f32) -> Option<Spot> {
+        if self.close().has(x, y) { return Some(Spot::Close) }
         let v = self.views();
         if v[0].has(x, y) { return Some(Spot::List) }
         if v[1].has(x, y) { return Some(Spot::Icons) }
@@ -406,7 +420,7 @@ impl Find {
             WM_MOUSELEAVE => { self.hover = None; self.touch(); None }
             WM_LBUTTONDOWN => {
                 match self.at(x, y) {
-                    Some(Spot::Row(i)) => self.sel = i,
+                    Some(Spot::Row(i)) => (self.sel, self.said) = (i, ""),
                     Some(Spot::List) => self.view(false),
                     Some(Spot::Icons) => self.view(true),
                     Some(Spot::Look(l)) => self.go(l, st),
@@ -416,7 +430,16 @@ impl Find {
                 None
             }
             WM_LBUTTONDBLCLK => match self.at(x, y) { Some(Spot::Row(_)) => self.run(Spot::Open, st), None if self.field().has(x, y) => { self.edit.all = true; self.touch(); None } _ => None },
-            WM_LBUTTONUP => match self.at(x, y) { Some(s @ (Spot::Open | Spot::Reveal)) => self.run(s, st), _ => None },
+            WM_LBUTTONUP => match self.at(x, y) { Some(s @ (Spot::Open | Spot::Reveal)) => self.run(s, st), Some(Spot::Close) => Some(Act::CloseMenu), _ => None },
+            WM_RBUTTONUP => match self.at(x, y) {
+                Some(Spot::Row(i)) => { self.sel = i; self.touch(); self.options((x, y), st) }
+                None if self.field().has(x, y) => {
+                    let mut v = vec![Entry::new("Paste", "\u{E77F}", Act::Field(Field::Paste))];
+                    if !self.edit.is_empty() { v.extend([Entry::new("Copy", "\u{E8C8}", Act::Field(Field::Copy)), Entry::new("Select all", "\u{E8B3}", Act::Field(Field::All)), Entry::new("Clear", "\u{E894}", Act::Field(Field::Clear))]) }
+                    Some(Act::MenuAt(v, self.on_screen((x, y))))
+                }
+                _ => None,
+            },
             WM_MOUSEWHEEL => { let y = self.scroll.target - (e.w >> 16) as i16 as f32 / 120.0 * 108.0; self.scroll_to(y, false); self.hover = None; self.touch(); None }
             WM_CHAR => {
                 if e.w < 32 || e.w == 127 { return None }
@@ -432,7 +455,45 @@ impl Find {
         }
     }
     fn view(&mut self, icons: bool) { self.icons = icons; self.scroll.snap(0.0); self.keep_in_view(true) }
-    fn typed(&mut self, st: &State) { self.blink = Instant::now(); self.then = None; self.question(st); self.touch(); self.place_ime() }
+    /// From our own place in the window to units from the screen's top left.
+    fn on_screen(&self, (x, y): (f32, f32)) -> (f32, f32) {
+        let (mut r, k, s) = (RECT::default(), self.glass.scale, self.screen.all);
+        unsafe { let _ = GetWindowRect(self.glass.hwnd, &mut r); }
+        ((r.left - s.left) as f32 / k + x, (r.top - s.top) as f32 / k + y)
+    }
+    /// What can be done with the selected thing.
+    fn options(&self, at: (f32, f32), st: &State) -> Option<Act> {
+        let v = match self.rows.get(self.sel)? {
+            Item::App(a) => return Some(Act::AppMenu(st.apps.get(*a)?.id.clone(), true)),
+            Item::Setting(_) => vec![Entry::new("Open", "\u{E8A7}", self.run(Spot::Open, st)?)],
+            Item::File(f) => {
+                let to = |w: FileDo| Act::File(w, f.path.clone());
+                let drive = f.path.len() <= 3;
+                let mut v = vec![Entry::new("Open", "\u{E8A7}", Act::Open(f.path.clone()))];
+                if !f.dir { v.push(Entry::new("Open with…", "\u{E7AC}", to(FileDo::With))) }
+                if !drive { v.push(Entry::new("Show in folder", "\u{E838}", Act::Reveal(f.path.clone()))) }
+                v.push(Entry::Line);
+                if !drive { v.push(Entry::new("Copy", "\u{E8C8}", to(FileDo::Copy))) }
+                v.push(Entry::new("Copy path", "\u{E71B}", to(FileDo::CopyPath)));
+                v.push(Entry::Line);
+                if !drive { v.push(Entry::new("Move to Recycle Bin", "\u{E74D}", to(FileDo::Bin))) }
+                v.push(Entry::new("Properties", "\u{E946}", to(FileDo::Properties)));
+                v
+            }
+        };
+        Some(Act::MenuAt(v, self.on_screen(at)))
+    }
+    pub fn say(&mut self, s: &'static str) { self.said = s; self.touch() }
+    /// The search box's own menu.
+    pub fn edit(&mut self, f: Field, st: &State) {
+        match f {
+            Field::Paste => if let Some(t) = clipboard() { self.edit.insert(t.lines().next().unwrap_or("")); self.typed(st) },
+            Field::Copy => if !self.edit.is_empty() { files::copy_text(&self.edit.text()); self.say("Copied") },
+            Field::All => { self.edit.all = true; self.touch() }
+            Field::Clear => { self.edit.clear(); self.typed(st) }
+        }
+    }
+    fn typed(&mut self, st: &State) { self.said = ""; self.blink = Instant::now(); self.then = None; self.question(st); self.touch(); self.place_ime() }
     /// Puts the Chinese input window next to the caret.
     fn place_ime(&self) {
         let (f, k) = (self.field(), self.glass.scale);
@@ -472,12 +533,19 @@ impl Find {
             VK_BACK => if !self.edit.is_empty() { self.edit.back(ctrl); self.typed(st) },
             VK_DELETE => if !self.edit.is_empty() { self.edit.delete(); self.typed(st) },
             VK_A if ctrl => self.edit.all = true,
-            VK_V if ctrl => if let Some(t) = clipboard() { self.edit.insert(t.lines().next().unwrap_or("")); self.typed(st) },
+            VK_V if ctrl => self.edit(Field::Paste, st),
+            VK_C if ctrl && self.edit.all => self.edit(Field::Copy, st),
+            VK_C if ctrl => if let Some(Item::File(f)) = self.rows.get(self.sel) { return Some(Act::File(FileDo::Copy, f.path.clone())) },
+            // the menu key, or its shortcut
+            VK_APPS => return self.beside(st),
+            VK_F10 if shift => return self.beside(st),
             _ => {}
         }
         None
     }
+    fn beside(&self, st: &State) -> Option<Act> { let r = self.place(self.sel); self.options((r.x + 40.0, r.y + r.h - self.scroll.pos), st) }
     fn step(&mut self, by: isize) {
+        self.said = "";
         let n = self.rows.len() as isize;
         if n == 0 { return }
         let to = self.sel as isize + by;
@@ -493,7 +561,7 @@ impl Find {
         self.scroll_to(if top - 6.0 < y { top - 6.0 } else if top + r.h + 6.0 > y + l.h { top + r.h + 6.0 - l.h } else { y }, now);
     }
 
-    fn run(&mut self, s: Spot, st: &State) -> Option<Act> {
+    fn run(&self, s: Spot, st: &State) -> Option<Act> {
         Some(match (self.rows.get(self.sel)?, s) {
             (Item::App(a), _) => Act::Open(st.apps.get(*a)?.id.clone()),
             (Item::Setting(0), _) => Act::Custom,

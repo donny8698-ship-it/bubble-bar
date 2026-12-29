@@ -3,7 +3,7 @@
 use super::util::*;
 use crate::core::names::{Index, Kid, Query};
 use std::{collections::HashMap, sync::{Arc, Condvar, Mutex, RwLock, atomic::{AtomicBool, Ordering::Relaxed}, mpsc::{Receiver, RecvTimeoutError, Sender, channel}}, time::{Duration, Instant}};
-use windows::{Win32::{Foundation::*, Storage::FileSystem::*, System::{Com::*, Threading::*}, UI::Shell::*}, core::*};
+use windows::{Win32::{Foundation::*, Storage::FileSystem::*, System::{Com::*, DataExchange::*, Memory::*, Ole::{CF_HDROP, CF_UNICODETEXT}, Threading::*}, UI::{Shell::*, WindowsAndMessaging::{CreateWindowExW, DestroyWindow, HWND_MESSAGE, WINDOW_EX_STYLE, WINDOW_STYLE}}}, core::*};
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Found { pub path: String, pub name: String, /** The folder it is in. */ pub place: String, pub dir: bool, pub size: u64, /** Unix time. */ pub time: i64, /** Its contents are online only. */ pub away: bool }
@@ -332,6 +332,67 @@ pub fn reveal(path: &str) {
     });
 }
 
+/// Asks Windows to do something with a file that brings up a window of its own.
+fn verb(path: &str, verb: PCWSTR) {
+    let (p, v) = (wide(path), verb.0 as usize);
+    std::thread::spawn(move || unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        super::shell::claim_input();
+        let mut i = SHELLEXECUTEINFOW { cbSize: size_of::<SHELLEXECUTEINFOW>() as u32, fMask: SEE_MASK_INVOKEIDLIST | SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI, lpVerb: PCWSTR(v as *const u16), lpFile: PCWSTR(p.as_ptr()), nShow: 1, ..Default::default() };
+        let _ = ShellExecuteExW(&mut i);
+        CoUninitialize();
+    });
+}
+pub fn open_with(path: &str) { verb(path, w!("openas")) }
+pub fn properties(path: &str) { verb(path, w!("properties")) }
+/// Windows asks first, and it can be put back from the Recycle Bin.
+pub fn bin(path: &str) {
+    let p = wide(path);
+    std::thread::spawn(move || unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        super::shell::claim_input();
+        let _ = (|| -> Result<()> {
+            let o: IFileOperation = CoCreateInstance(&FileOperation, None, CLSCTX_ALL)?;
+            // and says so when it would be gone for good, as on some network drives
+            o.SetOperationFlags(FOF_ALLOWUNDO | FOF_WANTNUKEWARNING)?;
+            o.DeleteItem(&SHCreateItemFromParsingName::<_, _, IShellItem>(PCWSTR(p.as_ptr()), None)?, None)?;
+            o.PerformOperations()
+        })();
+        CoUninitialize();
+    });
+}
+
+/// The way Windows hands files over on the clipboard: a header, then the paths.
+fn drop_list(path: &str) -> Vec<u8> {
+    let head = DROPFILES { pFiles: size_of::<DROPFILES>() as u32, fWide: true.into(), ..Default::default() };
+    let mut b = unsafe { std::slice::from_raw_parts((&raw const head).cast::<u8>(), size_of::<DROPFILES>()) }.to_vec();
+    // each path ends with a zero, the list with another
+    for c in wide(path).into_iter().chain([0]) { b.extend(c.to_le_bytes()) }
+    b
+}
+pub fn copy_file(path: &str) { clip(CF_HDROP.0 as u32, drop_list(path)) }
+pub fn copy_text(t: &str) { clip(CF_UNICODETEXT.0 as u32, wide(t).into_iter().flat_map(u16::to_le_bytes).collect()) }
+fn clip(kind: u32, b: Vec<u8>) {
+    // another program may be holding the clipboard, so not on the thread that draws
+    std::thread::spawn(move || unsafe {
+        // Windows wants a window as its owner
+        let Ok(w) = CreateWindowExW(WINDOW_EX_STYLE(0), w!("STATIC"), None, WINDOW_STYLE(0), 0, 0, 0, 0, Some(HWND_MESSAGE), None, None, None) else { return };
+        for _ in 0..20 {
+            if OpenClipboard(Some(w)).is_err() { std::thread::sleep(Duration::from_millis(25)); continue }
+            let _ = EmptyClipboard();
+            if let Ok(g) = GlobalAlloc(GMEM_MOVEABLE, b.len()) {
+                let p = GlobalLock(g).cast::<u8>();
+                if !p.is_null() { std::ptr::copy_nonoverlapping(b.as_ptr(), p, b.len()); let _ = GlobalUnlock(g); }
+                // from here on it belongs to Windows, unless it refused
+                if p.is_null() || SetClipboardData(kind, Some(HANDLE(g.0))).is_err() { let _ = GlobalFree(Some(g)); }
+            }
+            let _ = CloseClipboard();
+            break
+        }
+        let _ = DestroyWindow(w);
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -383,6 +444,14 @@ mod tests {
         std::fs::remove_dir_all(&top).unwrap();
         look_again(&i, top.to_str().unwrap(), true);
         assert!(find(&i, "fresh").is_empty());
+    }
+    #[test]
+    fn a_file_for_the_clipboard() {
+        let b = drop_list("C:\\三哥.txt");
+        // the paths begin after a header of 20 bytes, are wide, and end with two zeros
+        assert_eq!((b[0], b[16], b.len()), (20, 1, 20 + (9 + 2) * 2));
+        let w: Vec<u16> = b[20..].chunks(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+        assert_eq!(String::from_utf16_lossy(&w), "C:\\三哥.txt\0\0");
     }
     #[test]
     fn the_windows_drive_stays_put() { assert!(drives().contains(&"C:".into()) && !can_be_unplugged("C:") && !can_be_unplugged("?:")) }

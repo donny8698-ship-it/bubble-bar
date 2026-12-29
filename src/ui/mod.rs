@@ -119,6 +119,7 @@ pub enum Act {
     Tray(crate::win::tray::Key, crate::win::tray::Click),
     AppMenu(String, bool), BarMenu, MoreApps, HiddenIcons, PowerMenu,
     Open(String), OpenAdmin(String), RunBox, FindFiles(String), /** Shows a file in its folder. */ Reveal(String),
+    /** Something from a file's menu. */ File(FileDo, String), /** The search box's menu. */ Field(Field), /** A menu over a panel: its lines, and where, in units from the screen's top left. */ MenuAt(Vec<menu::Item>, (f32, f32)),
     Pin(String), Unpin(String), StartPin(String), StartUnpin(String), Move(String, usize),
     Window(isize), CloseWindow(isize), CloseApp(String),
     Power(Power), Volume(f32), Mute, CloseMenu, Quit,
@@ -126,7 +127,13 @@ pub enum Act {
     /// Notifications: open the app, remove one or all, press something on a card. The calendar's month. Music.
     OpenNote(u32), Dismiss(u32), ClearNotes, Card(Vec<i32>, crate::win::notes::Press), Month(i32), Media(crate::win::media::Do),
     Custom, CloseCustom, Prefs(crate::core::prefs::Prefs, bool), Source(Option<crate::core::tide::Provider>),
+    /// Connecting an AI company's own program, and undoing it.
+    Tide(crate::win::connect::Ask),
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FileDo { With, Copy, CopyPath, Bin, Properties }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Field { Paste, Copy, All, Clear }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum How { Click, New, Admin }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
