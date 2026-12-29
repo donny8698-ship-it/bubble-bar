@@ -391,7 +391,8 @@ impl Find {
         if v[0].has(x, y) { return Some(Spot::List) }
         if v[1].has(x, y) { return Some(Spot::Icons) }
         let b = self.buttons();
-        if !self.rows.is_empty() { if b[0].has(x, y) { return Some(Spot::Open) } if b[1].has(x, y) { return Some(Spot::Reveal) } }
+        if !self.rows.is_empty() { if b[0].has(x, y) { return Some(Spot::Open) }
+            if b[1].has(x, y) { return Some(Spot::Reveal) } }
         if self.list().has(x, y) { return (0..self.rows.len()).find(|i| self.place(*i).has(x, y + self.scroll.pos)).map(Spot::Row) }
         let m = self.middle();
         self.side().into_iter().find(|(_, r)| r.has(x, y) && r.y + r.h <= m.y + m.h).map(|(i, _)| Spot::Look(LOOKS[i].0))

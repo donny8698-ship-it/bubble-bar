@@ -320,7 +320,11 @@ impl App {
                 News::Net(n) => self.st.net = n,
             }
         }
-        if self.st.new_icons() { bars = true; self.cards.touch(); if let Some(f) = &mut self.find { f.touch() } self.start.dirty = true; if let Some(m) = &mut self.menu { m.dirty = true } if let Some(p) = &mut self.preview { p.dirty = true } }
+        if self.st.new_icons() { bars = true; self.cards.touch(); if let Some(f) = &mut self.find { f.touch() }
+            self.start.dirty = true;
+            if let Some(m) = &mut self.menu { m.dirty = true }
+            if let Some(p) = &mut self.preview { p.dirty = true }
+        }
         while let Ok(k) = self.keys.try_recv() { self.shortcut(k) }
         if bars { self.redraw() }
     }

@@ -98,7 +98,7 @@ impl Index {
         let at = self.names.len() as u32;
         self.names.extend(name.bytes().filter(|b| *b != 0));
         self.names.push(0);
-        self.entries.push(Entry { name: at, up, time, flags: flags | zone * ZONE });
+        self.entries.push(Entry { name: at, up, time, flags: flags | (zone * ZONE) });
         self.entries.len() as u32 - 1
     }
     /// Room for everything is counted in 32 bits; far more than any drive holds, but never go past it.

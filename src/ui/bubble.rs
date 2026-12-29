@@ -208,7 +208,8 @@ impl Bubble {
         // later ones are drawn on top
         let hit = self.spots.iter().rfind(|s| s.0.has(x, y)).map(|s| s.2.clone());
         match e.msg {
-            WM_MOUSEMOVE => { if hit != self.hover { self.hover = hit; self.dirty = true } if self.focus.take().is_some() { self.dirty = true } None }
+            WM_MOUSEMOVE => { if hit != self.hover { self.hover = hit; self.dirty = true }
+                if self.focus.take().is_some() { self.dirty = true } None }
             WM_MOUSELEAVE => { self.hover = None; self.dirty = true; None }
             WM_LBUTTONUP => hit,
             WM_MOUSEWHEEL => { self.roll((e.w >> 16) as i16 as f32 / -120.0 * 90.0, st); None }
