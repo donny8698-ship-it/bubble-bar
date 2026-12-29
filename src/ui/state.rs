@@ -25,7 +25,7 @@ impl Images {
             unsafe { let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_APARTMENTTHREADED); }
             while let Ok(mut a) = larges.recv() {
                 while let Ok(n) = larges.try_recv() { a = n }
-                let i = a.2.then(|| icons::large(&a.1, 192)).flatten().or_else(|| icons::large_icon(&a.1, 192));
+                let i = a.2.then(|| icons::large(&a.1, 192)).flatten().or_else(|| icons::load(&a.1, 192));
                 if tell.send((a.0, i)).is_err() { return }
                 wake.now();
             }

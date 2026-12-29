@@ -15,17 +15,22 @@ pub fn large(path: &str, size: i32) -> Option<Image> {
         i
     }
 }
-/// An icon at a large size. Old programs only have a small one, which Windows puts in the middle
-/// of an empty frame; then the small one is better.
-pub fn large_icon(key: &str, size: i32) -> Option<Image> { load(key, size).filter(|i| !framed(i)).or_else(|| load(key, 48)) }
+/// Old programs only have a small icon, which Windows puts in the middle of an empty frame.
 fn framed(i: &Image) -> bool {
     let (w, h) = (i.w as usize, i.h as usize);
-    let clear = |x: usize, y: usize| i.px[(y * w + x) * 4 + 3] < 8;
-    // nothing at all between the frame at the edge and the middle half
-    w > 64 && h > 64 && (h / 16..h - h / 16).all(|y| (w / 16..w - w / 16).all(|x| (w / 4..w - w / 4).contains(&x) && (h / 4..h - h / 4).contains(&y) || clear(x, y)))
+    if w < 48 || w != h { return false }
+    let (rim, core) = (w / 16 + 1, (w - 34).min(w / 2 + w % 2) / 2);
+    let middle = |a: usize| (core..w - core).contains(&a);
+    // nothing at all between the frame at the edge and the middle
+    (rim..h - rim).all(|y| (rim..w - rim).all(|x| middle(x) && middle(y) || i.px[(y * w + x) * 4 + 3] < 8))
 }
-/// `key` is an app id (AppsFolder name) or a path.
+/// `key` is an app id (AppsFolder name) or a path. Smaller than asked for when that is all there is.
 pub fn load(key: &str, size: i32) -> Option<Image> {
+    let i = load_at(key, size)?;
+    if !framed(&i) { return Some(i) }
+    [48, 32].into_iter().filter(|s| *s < size).filter_map(|s| load_at(key, s)).find(|i| !framed(i)).or(Some(i))
+}
+fn load_at(key: &str, size: i32) -> Option<Image> {
     let try_one = |name: String| -> Option<Image> {
         unsafe {
             let f: IShellItemImageFactory = SHCreateItemFromParsingName(PCWSTR(wide(&name).as_ptr()), None).ok()?;
@@ -104,5 +109,20 @@ pub fn from_window(h: isize) -> Option<Image> {
         }
         let c = GetClassLongPtrW(hwnd(h), GCLP_HICON);
         (c != 0).then(|| from_icon(c as isize)).flatten()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn small_icons_in_a_frame() {
+        let draw = |w: usize, on: &dyn Fn(usize, usize) -> bool| Image { w: w as u32, h: w as u32, px: (0..w * w).flat_map(|i| if on(i % w, i / w) { [9, 9, 9, 255] } else { [0; 4] }).collect() };
+        for w in [48, 56, 192] {
+            let small = |x: usize, y: usize| { let (a, b) = ((w - 32) / 2, (w + 32) / 2); (a..b).contains(&x) && (a..b).contains(&y) };
+            assert!(framed(&draw(w, &|x, y| x == 0 || y == 0 || x == w - 1 || y == w - 1 || small(x, y))), "{w}");
+            assert!(!framed(&draw(w, &|x, y| x > 4 && y > 4 && x < w - 5 && y < w - 5)), "{w}");
+        }
+        assert!(!framed(&draw(32, &|x, _| x == 15)));
     }
 }

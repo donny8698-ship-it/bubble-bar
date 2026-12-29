@@ -316,7 +316,7 @@ impl Find {
             }
         });
         if self.rows.is_empty() && !self.waiting {
-            let s = if files::LISTING.load(Relaxed) { "Nothing yet. Your files are still being listed." } else if q.trim().is_empty() { "Nothing here." } else { "Nothing matches. Check the spelling, or choose Everything." };
+            let s = if files::LISTING.load(Relaxed) { "Nothing yet. Your files are still being listed." } else if q.trim().is_empty() { "Nothing here." } else if self.look == Look::Everything { "Nothing matches. Check the spelling." } else { "Nothing matches. Check the spelling, or choose Everything." };
             d.text(s, Rect::new(l.x + 12.0, l.y + 14.0, l.w - 24.0, 40.0), 13.0, false, t.dim, Align::Center);
         }
         let long = self.long();
@@ -329,7 +329,7 @@ impl Find {
         line(Rect::new(p.x, p.y + p.h - FOOT, p.w, 1.0));
         let r = Rect::new(p.x + 18.0, p.y + p.h - FOOT, p.w - 36.0, FOOT);
         let n = self.total + self.rows.len() - self.files.len().min(self.rows.len());
-        let mut s = if !q.trim().is_empty() { format!("{} found", thousands(n)) } else if self.look == Look::Everything { "Recent files".into() } else { format!("{} items", thousands(n)) };
+        let mut s = if !q.trim().is_empty() { format!("{} found", thousands(n)) } else if self.look == Look::Everything { "Recent files".into() } else { format!("{} item{}", thousands(n), if n == 1 { "" } else { "s" }) };
         if files::LISTING.load(Relaxed) { s.push_str(". Still listing your files, which happens once") }
         d.text(&s, r, 12.0, false, t.dim, Align::Left);
         d.text("Enter opens, Ctrl+Enter shows in folder, Esc closes", r, 12.0, false, t.dim, Align::Right);
