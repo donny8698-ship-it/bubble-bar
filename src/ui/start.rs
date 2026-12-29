@@ -454,7 +454,7 @@ fn person() -> String {
 }
 
 /// Reads the clipboard's text, waiting a moment at most: a program that has stopped responding can hold it up.
-fn clipboard() -> Option<String> {
+pub fn clipboard() -> Option<String> {
     let (tell, heard) = std::sync::mpsc::channel();
     std::thread::spawn(move || { let _ = tell.send(read_clipboard()); });
     heard.recv_timeout(std::time::Duration::from_millis(400)).ok().flatten()

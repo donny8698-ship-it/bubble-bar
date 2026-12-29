@@ -1,7 +1,7 @@
 //! Runs everything: collects news from the background threads, handles events one at a time,
 //! and draws only what has changed.
-use super::{bar::{Bar, Hit}, bubble::{Bubble, Kind}, cards::Cards, custom::Custom, menu::*, preview::*, start::Start, state::*, *};
-use crate::{core::{prefs::Switch, tide::{Provider, Reading}}, win::{apps::{self, App as Program}, keys, media, meters::{self, Meter}, notes::{self, Press}, shell, status::{self, Screen}, taskbar, tidefiles, tray, util::*, watch, windows as wins}};
+use super::{bar::{Bar, Hit}, bubble::{Bubble, Kind}, cards::Cards, custom::Custom, find::Find, menu::*, preview::*, start::Start, state::*, *};
+use crate::{core::{prefs::Switch, tide::{Provider, Reading}}, win::{apps::{self, App as Program}, files, keys, media, meters::{self, Meter}, notes::{self, Press}, shell, status::{self, Screen}, taskbar, tidefiles, tray, util::*, watch, windows as wins}};
 use std::{sync::atomic::Ordering::Relaxed, sync::mpsc::{Receiver, Sender, channel}, time::{Duration, Instant}};
 use windows::Win32::{Graphics::DirectComposition::DCompositionWaitForCompositorClock, System::{Com::*, Threading::*}};
 
@@ -28,6 +28,8 @@ struct App {
     bubble: Option<Bubble>,
     cards: Cards,
     custom: Option<Custom>,
+    find: Option<Find>,
+    files: (Sender<(u64, crate::core::names::Query)>, Receiver<files::Hits>),
     menu: Option<Menu>,
     preview: Option<Preview>,
     tip: Option<Tip>,
@@ -97,12 +99,13 @@ pub fn run(opt: Options) -> Result<()> {
     let start = Start::new(&st, screens[0], lift)?;
     let cards = Cards::new(&st, screens[0], lift)?;
     let (tm, media_rx) = channel();
+    let (tf, files_rx) = channel();
     if !opt.beside {
         tray::start(tt, wake);
         keys::start(tk, wake);
     }
     let mut a = App {
-        opt, st, bars, start, bubble: None, cards, custom: None, menu: None, preview: None, tip: None, meter, volume: Default::default(), rested: None, left: None, last_popup: None,
+        opt, st, bars, start, bubble: None, cards, custom: None, find: None, files: (files::start(tf, wake), files_rx), menu: None, preview: None, tip: None, meter, volume: Default::default(), rested: None, left: None, last_popup: None,
         windows, tray: tray_rx, shell: shell_rx, ask, notes: None, looked: now(), unseen: false, media: (media::start(tm, wake), media_rx), watching: false, keys: keys_rx, news, tell, wake, second: Instant::now(), apps_due: None, apps_read: Instant::now(), top_due: None, wants: None, rebuild: false, quit: false, frames: 0, slow: vec![], gaps: vec![], turns: 0, shown: (None, vec![]), spent: [Duration::ZERO; 3], parts: String::new(), places: String::new(),
     };
     keys::MENU.store(a.st.prefs.on(Switch::Keys), Relaxed);
@@ -216,6 +219,7 @@ impl App {
     fn next(&self) -> u32 {
         let mut ms = 1000u32.saturating_sub(self.second.elapsed().as_millis() as u32).max(1);
         if self.start.open { ms = ms.min(self.start.next_blink()) }
+        if let Some(f) = self.find.as_ref().filter(|f| f.open) { ms = ms.min(f.next_blink()) }
         for (t, wait) in [(self.rested.as_ref().map(|r| r.2), REST), (self.left, 260)] { if let Some(t) = t { ms = ms.min((wait + 5).saturating_sub(t.elapsed().as_millis() as u32).max(1)) } }
         if let Some((_, _, t)) = self.wants { ms = ms.min(t.saturating_duration_since(Instant::now()).as_millis() as u32 + 1) }
         ms
@@ -226,7 +230,7 @@ impl App {
     fn check_keys(&mut self) {
         let Some((h, n, t)) = self.wants else { return };
         if t > Instant::now() { return }
-        let alive = self.start.open && self.start.id() == h || self.bubble.as_ref().is_some_and(|b| b.id() == h && !b.ending()) || self.menu.as_ref().is_some_and(|m| m.id() == h) || self.custom.as_ref().is_some_and(|c| c.id() == h);
+        let alive = self.start.open && self.start.id() == h || self.bubble.as_ref().is_some_and(|b| b.id() == h && !b.ending()) || self.menu.as_ref().is_some_and(|m| m.id() == h) || self.custom.as_ref().is_some_and(|c| c.id() == h) || self.find.as_ref().is_some_and(|f| f.open && f.id() == h);
         if !alive || n >= 4 || super::is_front(h) { self.wants = None; return }
         super::focus(hwnd(h));
         self.wants = Some((h, n + 1, Instant::now() + Duration::from_millis(80)));
@@ -293,6 +297,10 @@ impl App {
             if let Some(a) = art { self.st.art = a.and_then(|i| self.st.g.bitmap(i.w, i.h, &i.px).ok()) }
             self.fit_bubble();
         }
+        while let Ok(h) = self.files.1.try_recv() {
+            if self.opt.seconds.is_some() { println!("files: {} found, {} shown, {:.1} ms", h.total, h.list.len(), h.ms) }
+            if let Some(a) = self.find.as_mut().and_then(|f| f.hits(h, &self.st)) { self.act(a, None) }
+        }
         while let Ok(n) = self.news.try_recv() {
             bars = true;
             match n {
@@ -302,7 +310,7 @@ impl App {
                 News::Net(n) => self.st.net = n,
             }
         }
-        if self.st.new_icons() { bars = true; self.cards.touch(); self.start.dirty = true; if let Some(m) = &mut self.menu { m.dirty = true } if let Some(p) = &mut self.preview { p.dirty = true } }
+        if self.st.new_icons() { bars = true; self.cards.touch(); if let Some(f) = &mut self.find { f.touch() } self.start.dirty = true; if let Some(m) = &mut self.menu { m.dirty = true } if let Some(p) = &mut self.preview { p.dirty = true } }
         while let Ok(k) = self.keys.try_recv() { self.shortcut(k) }
         if bars { self.redraw() }
     }
@@ -360,7 +368,7 @@ impl App {
     fn waits(&mut self) {
         if let Some((bar, hit, t)) = self.rested.clone() && t.elapsed().as_millis() as u32 >= REST {
             self.rested = None;
-            if self.menu.is_some() || self.start.open || self.bubble.as_ref().is_some_and(|b| !b.ending()) { return }
+            if self.menu.is_some() || self.start.open || self.bubble.as_ref().is_some_and(|b| !b.ending()) || self.find.as_ref().is_some_and(|f| f.open) { return }
             let lift = self.lift();
             let Some(b) = self.bars.iter().find(|b| b.id() == bar && b.hover.as_ref() == Some(&hit) && !b.dragging()) else { return };
             let (screen, x) = (b.screen, b.anchor(&hit));
@@ -380,7 +388,7 @@ impl App {
     }
 
     fn make_again(&mut self) -> Result<()> {
-        (self.bubble, self.menu, self.preview, self.tip, self.custom) = (None, None, None, None, None);
+        (self.bubble, self.menu, self.preview, self.tip, self.custom, self.find) = (None, None, None, None, None, None);
         let lift = self.lift();
         let screens = screens(&self.opt);
         if screens.is_empty() { return Ok(()) }
@@ -401,16 +409,18 @@ impl App {
         if watch != self.watching { self.watching = watch; let _ = self.media.0.send(media::Ask::Watch(watch)); }
         let start = self.start.open;
         let hidden = self.menu.as_ref().is_some_and(|m| matches!(m.body, Body::Icons));
+        let find = self.find.as_ref().filter(|f| f.open).map(|f| f.screen());
         let (timed, t0) = (self.opt.seconds.is_some(), Instant::now());
         let mut parts = String::new();
         let mut lap = |n: &str| if timed { parts.push_str(&format!("{n} until {:.1}  ", t0.elapsed().as_secs_f32() * 1000.0)) };
         for b in &mut self.bars {
-            let open = if start && b.screen == self.start.screen() { Some(Hit::Start) } else if let Some(x) = bubble.as_ref().filter(|x| x.1 == b.screen) { Some(x.0.clone()) } else { (hidden && b.screen.main).then_some(Hit::Hidden) };
+            let open = if start && b.screen == self.start.screen() { Some(Hit::Start) } else if find == Some(b.screen) { Some(Hit::Search) } else if let Some(x) = bubble.as_ref().filter(|x| x.1 == b.screen) { Some(x.0.clone()) } else { (hidden && b.screen.main).then_some(Hit::Hidden) };
             if open != b.open { b.open = open; b.dirty = true }
             if b.dirty && !b.away { let m = b.draw(&self.st, dt)?; b.dirty = m; moving |= m }
         }
         lap("bars");
         if self.start.dirty || (self.start.open && self.start.next_blink() >= 520) { let m = self.start.draw(&self.st, dt)?; self.start.dirty = m; moving |= m }
+        if let Some(f) = &mut self.find && (f.dirty || f.open && f.next_blink() >= 520) { moving |= f.draw(&self.st, dt)? }
         lap("start");
         if self.bubble.as_ref().is_some_and(|b| b.over(calm)) { self.bubble = None }
         if let Some(b) = &mut self.bubble && b.dirty { moving |= b.draw(&self.st, dt)?; }
@@ -457,6 +467,13 @@ impl App {
             let b = self.bubble.as_mut().unwrap();
             if gone { b.finish(); return }
             if let Some(a) = b.event(&e, &self.st) { self.act(a, None) }
+            return;
+        }
+        if let Some(f) = self.find.as_mut().filter(|f| f.id() == e.hwnd || f.mist_id() == e.hwnd) {
+            // a click on the mist, or on another window, ends the search
+            let gone = e.msg == WM_CLOSE || f.id() == e.hwnd && e.msg == WM_ACTIVATE && e.w & 0xffff == 0 || f.mist_id() == e.hwnd && matches!(e.msg, WM_LBUTTONDOWN | WM_RBUTTONDOWN);
+            if gone { f.hide(); return }
+            if f.id() == e.hwnd && let Some(a) = f.event(&e, &self.st) { self.act(a, None) }
             return;
         }
         if e.hwnd == self.cards.id() { if let Some(a) = self.cards.event(&e) { self.act(a, None) } return }
@@ -526,6 +543,7 @@ impl App {
 
     fn close(&mut self) {
         self.start.hide();
+        if let Some(f) = &mut self.find { f.hide() }
         if let Some(b) = &mut self.bubble { b.finish() }
         (self.menu, self.preview, self.tip, self.rested) = (None, None, None, None);
     }
@@ -560,9 +578,14 @@ impl App {
         if self.bars.is_empty() { return }
         let here = bar.unwrap_or_else(|| self.here());
         match a {
-            Act::Start | Act::Search => {
+            Act::Search => {
+                let was = self.find.as_ref().is_some_and(|f| f.open);
+                self.close();
+                if !was { self.open_find("") }
+            }
+            Act::Start => {
                 let same = self.start.screen() == self.bars[here].screen;
-                if self.start.open && same && a == Act::Start { self.close(); return }
+                if self.start.open && same { self.close(); return }
                 self.close();
                 let (s, x) = (self.bars[here].screen, self.bars[here].spots().iter().find(|s| s.1 == Hit::Start).map_or(12.0, |s| s.0.x));
                 // apps may have been installed or removed since
@@ -665,7 +688,8 @@ impl App {
             Act::Open(t) => { self.close(); apps::open(&t, apps::How::Normal) }
             Act::OpenAdmin(t) => { self.close(); apps::open(&t, apps::How::Admin) }
             Act::RunBox => { self.close(); shell::win_plus(VK_R) }
-            Act::FindFiles(q) => { self.close(); apps::open(&search_link(&q), apps::How::Normal) }
+            Act::FindFiles(q) => { self.close(); self.open_find(&q) }
+            Act::Reveal(f) => { self.close(); files::reveal(&f) }
             Act::Pin(id) => { self.menu = None; self.st.pin(&id, true); self.redraw() }
             Act::Unpin(id) => { self.menu = None; self.st.pin(&id, false); self.redraw() }
             Act::StartPin(id) => { self.menu = None; self.st.start_pin(&id, true); self.back_to_start() }
@@ -702,6 +726,17 @@ impl App {
             }
             Act::Source(p) => { self.st.choose(p); self.redraw(); if let Some(c) = &mut self.custom { c.dirty = true } }
         }
+    }
+    fn open_find(&mut self, text: &str) {
+        let s = self.bars[self.here()].screen;
+        let began = Instant::now();
+        if self.find.as_ref().is_none_or(|f| !f.fits(&self.st, s)) { self.find = Find::new(&self.st, s, self.files.0.clone()).ok() }
+        let Some(f) = &mut self.find else { return };
+        let _ = f.show(&self.st, text);
+        let h = f.glass.hwnd;
+        self.clocked("search", began);
+        self.give_keys(h);
+        self.clocked("search, with keyboard", began);
     }
     /// How long something took to appear, printed in timed test runs.
     fn clocked(&self, what: &str, since: Instant) { if self.opt.seconds.is_some() { println!("{what}: {:.1} ms", since.elapsed().as_secs_f32() * 1000.0) } }
@@ -754,12 +789,6 @@ fn next_frame() {
 /// Icons the user has set to always show, by program path in lower case.
 fn promoted() -> Vec<String> { meters::promoted_icons().into_iter().filter_map(|p| apps::expand(&p)).collect() }
 
-pub fn search_link(q: &str) -> String {
-    let mut s = String::from("search-ms:query=");
-    for b in q.bytes() { if b.is_ascii_alphanumeric() { s.push(b as char) } else { s.push_str(&format!("%{b:02X}")) } }
-    s
-}
-
 /// The command for each power choice, or None when Windows has a call for it.
 fn power_command(p: Power) -> Option<&'static [&'static str]> {
     match p { Power::ShutDown => Some(&["/s", "/hybrid", "/t", "0"]), Power::Restart => Some(&["/r", "/t", "0"]), Power::SignOut => Some(&["/l"]), _ => None }
@@ -787,6 +816,4 @@ mod tests {
         assert_eq!(power_command(Power::Restart).unwrap()[0], "/r");
         assert_eq!(power_command(Power::ShutDown).unwrap()[0], "/s");
     }
-    #[test]
-    fn search_links_are_escaped() { assert_eq!(search_link("a b&c=中"), "search-ms:query=a%20b%26c%3D%E4%B8%AD"); }
 }

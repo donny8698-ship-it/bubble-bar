@@ -5,6 +5,25 @@ use windows::{Win32::{Foundation::*, Graphics::Gdi::*, UI::{Shell::*, WindowsAnd
 #[derive(Clone, PartialEq)]
 pub struct Image { pub w: u32, pub h: u32, pub px: Vec<u8> }
 
+/// What a picture, film or document shows, when Windows can make a small picture of it.
+pub fn large(path: &str, size: i32) -> Option<Image> {
+    unsafe {
+        let f: IShellItemImageFactory = SHCreateItemFromParsingName(PCWSTR(wide(path).as_ptr()), None).ok()?;
+        let b = f.GetImage(SIZE { cx: size, cy: size }, SIIGBF_THUMBNAILONLY).ok()?;
+        let i = from_bitmap(b);
+        let _ = DeleteObject(b.into());
+        i
+    }
+}
+/// An icon at a large size. Old programs only have a small one, which Windows puts in the middle
+/// of an empty frame; then the small one is better.
+pub fn large_icon(key: &str, size: i32) -> Option<Image> { load(key, size).filter(|i| !framed(i)).or_else(|| load(key, 48)) }
+fn framed(i: &Image) -> bool {
+    let (w, h) = (i.w as usize, i.h as usize);
+    let clear = |x: usize, y: usize| i.px[(y * w + x) * 4 + 3] < 8;
+    // nothing at all between the frame at the edge and the middle half
+    w > 64 && h > 64 && (h / 16..h - h / 16).all(|y| (w / 16..w - w / 16).all(|x| (w / 4..w - w / 4).contains(&x) && (h / 4..h - h / 4).contains(&y) || clear(x, y)))
+}
 /// `key` is an app id (AppsFolder name) or a path.
 pub fn load(key: &str, size: i32) -> Option<Image> {
     let try_one = |name: String| -> Option<Image> {

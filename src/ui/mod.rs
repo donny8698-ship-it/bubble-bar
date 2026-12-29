@@ -6,6 +6,7 @@ pub mod board;
 pub mod bubble;
 pub mod cards;
 pub mod custom;
+pub mod find;
 pub mod gauges;
 pub mod menu;
 pub mod preview;
@@ -117,7 +118,7 @@ pub enum Act {
     App(String, How), Bubble(bubble::Kind, bar::Hit), Pick(crate::core::tide::Provider),
     Tray(crate::win::tray::Key, crate::win::tray::Click),
     AppMenu(String, bool), BarMenu, MoreApps, HiddenIcons, PowerMenu,
-    Open(String), OpenAdmin(String), RunBox, FindFiles(String),
+    Open(String), OpenAdmin(String), RunBox, FindFiles(String), /** Shows a file in its folder. */ Reveal(String),
     Pin(String), Unpin(String), StartPin(String), StartUnpin(String), Move(String, usize),
     Window(isize), CloseWindow(isize), CloseApp(String),
     Power(Power), Volume(f32), Mute, CloseMenu, Quit,

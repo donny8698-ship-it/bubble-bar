@@ -4,7 +4,7 @@ use std::{collections::HashMap, mem::ManuallyDrop};
 use windows::{
     Graphics::Effects::*,
     System::DispatcherQueueController,
-    UI::Composition::{CompositionBackdropBrush, CompositionEffectSourceParameter, CompositionRoundedRectangleGeometry, CompositionStretch, CompositionSurfaceBrush, Compositor, ContainerVisual, Desktop::DesktopWindowTarget, SpriteVisual},
+    UI::Composition::{AnimationDirection, AnimationIterationBehavior, CompositionBackdropBrush, CompositionEffectSourceParameter, CompositionRoundedRectangleGeometry, CompositionStretch, CompositionSurfaceBrush, Compositor, ContainerVisual, Desktop::DesktopWindowTarget, SpriteVisual},
     Win32::{
         Foundation::*,
         Graphics::{
@@ -320,9 +320,11 @@ impl IGraphicsEffectD2D1Interop_Impl for Cut_Impl {
     fn GetSourceCount(&self) -> Result<u32> { Ok(2) }
 }
 
+fn span(seconds: f32) -> windows::Foundation::TimeSpan { windows::Foundation::TimeSpan { duration: (seconds * 1e7) as i64 } }
+
 /// Blur over most of a screen, solid in the middle and thinning out to nothing at the edges,
 /// with slow smoke in it. Windows' compositor moves it, so it costs us nothing while it is up.
-pub struct Mist { pub hwnd: HWND, _target: DesktopWindowTarget, root: ContainerVisual }
+pub struct Mist { pub hwnd: HWND, _target: DesktopWindowTarget, root: ContainerVisual, motion: bool }
 impl Mist {
     pub fn new(g: &Gfx, class: PCWSTR, at: (i32, i32), size: (i32, i32), dark: bool, motion: bool) -> Result<Self> {
         let (w, h) = (size.0 as f32, size.1 as f32);
@@ -348,11 +350,56 @@ impl Mist {
             cut.SetSourceParameter(h!("blur"), &g.blur)?;
             cut.SetSourceParameter(h!("mask"), &mask)?;
             blur.SetBrush(&cut)?;
-            root.Children()?.InsertAtBottom(&blur)?;
-            Ok(Self { hwnd, _target: target, root })
+            let all = root.Children()?;
+            all.InsertAtBottom(&blur)?;
+            // a breath of colour over the blur, just as soft at the edges
+            let tint = g.comp.CreateSpriteVisual()?;
+            tint.SetSize(Vector2 { x: w, y: h })?;
+            let veil = g.comp.CreateMaskBrush()?;
+            let c = if dark { windows::UI::Color { A: 66, R: 57, G: 61, B: 67 } } else { windows::UI::Color { A: 94, R: 255, G: 255, B: 255 } };
+            veil.SetSource(&g.comp.CreateColorBrushWithColor(c)?)?;
+            veil.SetMask(&mask)?;
+            tint.SetBrush(&veil)?;
+            all.InsertAtTop(&tint)?;
+            // three clouds of smoke, drifting to and fro: left, top, width, height, seconds, way there
+            let cloud = g.picture(128, 128, |x, y| {
+                let k = (1.0 - ((x - 0.5).powi(2) + (y - 0.5).powi(2)).sqrt() * 2.0).clamp(0.0, 1.0);
+                let a = 0.26 * k * k * (3.0 - 2.0 * k);
+                [a * 0.99, a * 0.93, a * 0.89, a]
+            })?;
+            for (x, y, cw, ch, s, to) in [(0.02, 0.10, 0.52, 0.56, 19.0, (0.10, 0.07)), (0.46, 0.04, 0.50, 0.60, 25.0, (-0.09, 0.08)), (0.20, 0.42, 0.62, 0.52, 31.0, (0.08, -0.06))] {
+                let v = g.comp.CreateSpriteVisual()?;
+                v.SetSize(Vector2 { x: w * cw, y: h * ch })?;
+                let from = Vector3 { x: w * x, y: h * y, z: 0.0 };
+                v.SetOffset(from)?;
+                v.SetBrush(&cloud)?;
+                if motion {
+                    let a = g.comp.CreateVector3KeyFrameAnimation()?;
+                    let ease = g.comp.CreateCubicBezierEasingFunction(Vector2 { x: 0.42, y: 0.0 }, Vector2 { x: 0.58, y: 1.0 })?;
+                    a.InsertKeyFrame(0.0, from)?;
+                    a.InsertKeyFrameWithEasingFunction(1.0, Vector3 { x: from.x + w * to.0, y: from.y + h * to.1, z: 0.0 }, &ease)?;
+                    a.SetDuration(span(s))?;
+                    a.SetIterationBehavior(AnimationIterationBehavior::Forever)?;
+                    a.SetDirection(AnimationDirection::Alternate)?;
+                    v.StartAnimation(h!("Offset"), &a)?;
+                }
+                all.InsertAtTop(&v)?;
+            }
+            Ok(Self { hwnd, _target: target, root, motion })
         }
     }
-    pub fn show(&self) -> Result<()> { unsafe { let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE); } self.root.SetOpacity(1.0) }
+    /// Comes up or thins out in the time the search window takes. Hide it with `gone` afterwards.
+    pub fn show(&self, on: bool) -> Result<()> {
+        if on { unsafe { let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE); } }
+        let to = if on { 1.0 } else { 0.0 };
+        if !self.motion { return self.root.SetOpacity(to) }
+        let c = self.root.Compositor()?;
+        let a = c.CreateScalarKeyFrameAnimation()?;
+        a.InsertKeyFrame(1.0, to)?;
+        a.SetDuration(span(if on { 0.16 } else { 0.12 }))?;
+        self.root.StartAnimation(h!("Opacity"), &a)
+    }
+    pub fn gone(&self) { unsafe { let _ = ShowWindow(self.hwnd, SW_HIDE); } }
 }
 impl Drop for Mist { fn drop(&mut self) { unsafe { let _ = DestroyWindow(self.hwnd); } } }
 

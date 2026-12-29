@@ -1,5 +1,6 @@
 //! One file per Windows feature.
 pub mod apps;
+pub mod files;
 pub mod glass;
 pub mod keys;
 pub mod icons;

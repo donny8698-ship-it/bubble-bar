@@ -71,7 +71,7 @@ pub enum How { Normal, Admin }
 pub fn task_manager() -> String { format!("{}\\System32\\Taskmgr.exe", std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".into())) }
 /// Anything that is not a path or a link is an app id.
 fn full(t: &str) -> String {
-    if t.contains(":\\") || t.starts_with("\\\\") || ["shell:", "ms-", "::", "search-ms:"].iter().any(|p| t.starts_with(p)) { t.into() } else { format!("shell:AppsFolder\\{t}") }
+    if t.contains(":\\") || t.starts_with("\\\\") || ["shell:", "ms-", "::"].iter().any(|p| t.starts_with(p)) { t.into() } else { format!("shell:AppsFolder\\{t}") }
 }
 
 /// Opens an app id, file, folder or settings link. Runs on its own thread: the shell can be slow.
@@ -80,7 +80,9 @@ pub fn open(target: &str, how: How) {
     std::thread::spawn(move || unsafe {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         let w = wide(&t);
-        let mut i = SHELLEXECUTEINFOW { cbSize: size_of::<SHELLEXECUTEINFOW>() as u32, fMask: SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI, lpVerb: if how == How::Admin { w!("runas") } else { PCWSTR::null() }, lpFile: PCWSTR(w.as_ptr()), nShow: 1, ..Default::default() };
+        // a program finds its own files beside it, as when opened from its folder
+        let dir = t.get(1..3).filter(|c| *c == ":\\").and_then(|_| std::path::Path::new(&t).parent()).map(|d| wide(&d.to_string_lossy()));
+        let mut i = SHELLEXECUTEINFOW { cbSize: size_of::<SHELLEXECUTEINFOW>() as u32, fMask: SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI, lpVerb: if how == How::Admin { w!("runas") } else { PCWSTR::null() }, lpFile: PCWSTR(w.as_ptr()), lpDirectory: dir.as_ref().map_or(PCWSTR::null(), |d| PCWSTR(d.as_ptr())), nShow: 1, ..Default::default() };
         super::shell::claim_input();
         let _ = AllowSetForegroundWindow(ASFW_ANY);
         let _ = ShellExecuteExW(&mut i);
@@ -93,7 +95,7 @@ mod tests {
     use super::*;
     #[test]
     fn links_and_files_are_not_taken_for_apps() {
-        for t in ["search-ms:query=x", "ms-settings:display", "shell:Downloads", "::{20D04FE0}", "C:\\x\\y.exe", "\\\\server\\x.exe"] { assert_eq!(full(t), t) }
+        for t in ["ms-settings:display", "shell:Downloads", "::{20D04FE0}", "C:\\x\\y.exe", "\\\\server\\x.exe"] { assert_eq!(full(t), t) }
         assert_eq!(full("Chrome"), "shell:AppsFolder\\Chrome");
         assert!(std::path::Path::new(&task_manager()).exists() && full(&task_manager()) == task_manager());
     }

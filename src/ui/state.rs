@@ -13,23 +13,44 @@ pub struct Group { pub id: String, pub name: String, pub exe: String, pub wins: 
 
 struct IconAsk { key: String, exe: String, hwnd: isize }
 /// Icons, fetched in the background the first time each is drawn.
-pub struct Images { have: RefCell<HashMap<String, Option<ID2D1Bitmap1>>>, ask: Sender<IconAsk>, got: Receiver<(String, Option<Image>)> }
+pub struct Images { have: RefCell<HashMap<String, Option<ID2D1Bitmap1>>>, ask: Sender<IconAsk>, got: Receiver<(String, Option<Image>)>, /** The one large picture in use, by its key. */ large: RefCell<(String, Option<ID2D1Bitmap1>)>, ask_large: Sender<(String, String, bool)> }
 impl Images {
     fn new(wake: Wake) -> Self {
         let (ask, todo) = channel::<IconAsk>();
         let (send, got) = channel();
+        let (ask_large, larges) = channel::<(String, String, bool)>();
+        let tell = send.clone();
+        // apart from the small ones: a picture of a long video can take a while
+        std::thread::spawn(move || {
+            unsafe { let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_APARTMENTTHREADED); }
+            while let Ok(mut a) = larges.recv() {
+                while let Ok(n) = larges.try_recv() { a = n }
+                let i = a.2.then(|| icons::large(&a.1, 192)).flatten().or_else(|| icons::large_icon(&a.1, 192));
+                if tell.send((a.0, i)).is_err() { return }
+                wake.now();
+            }
+        });
         std::thread::spawn(move || {
             unsafe { let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_APARTMENTTHREADED); }
             while let Ok(a) = todo.recv() {
-                let i = icons::load(&a.key, 56)
+                let i = a.key.strip_prefix("file:").map_or_else(|| if a.key.starts_with("ext:") { None } else { icons::load(&a.key, 56) }, |p| icons::load(p, 56))
                     .or_else(|| (a.hwnd != 0).then(|| icons::from_window(a.hwnd)).flatten())
                     .or_else(|| (!a.exe.is_empty()).then(|| icons::load(&a.exe, 56)).flatten());
                 if send.send((a.key, i)).is_err() { return }
                 wake.now();
             }
         });
-        Self { have: Default::default(), ask, got }
+        Self { have: Default::default(), ask, got, large: Default::default(), ask_large }
     }
+    /// A large picture of an app or file; `inside` asks for what a picture or film shows.
+    pub fn large(&self, target: &str, inside: bool) -> Option<ID2D1Bitmap1> {
+        let mut l = self.large.borrow_mut();
+        let key = format!("large:{target}");
+        if l.0 != key { *l = (key.clone(), None); let _ = self.ask_large.send((key, target.into(), inside)); }
+        l.1.clone()
+    }
+    /// Lets go of the pictures of single files, which the search window collects by the hundred.
+    pub fn tidy(&self) { self.have.borrow_mut().retain(|k, _| !k.starts_with("file:")); *self.large.borrow_mut() = Default::default() }
     pub fn get(&self, key: &str, exe: &str, hwnd: isize) -> Option<ID2D1Bitmap1> {
         if let Some(i) = self.have.borrow().get(key) { return i.clone() }
         self.have.borrow_mut().insert(key.into(), None);
@@ -40,7 +61,8 @@ impl Images {
         let mut any = false;
         while let Ok((k, i)) = self.got.try_recv() {
             any = true;
-            self.have.borrow_mut().insert(k, i.and_then(|i| g.bitmap(i.w, i.h, &i.px).ok()));
+            let b = i.and_then(|i| g.bitmap(i.w, i.h, &i.px).ok());
+            if k.starts_with("large:") { let mut l = self.large.borrow_mut(); if l.0 == k { l.1 = b } } else { self.have.borrow_mut().insert(k, b); }
         }
         any
     }

@@ -75,6 +75,30 @@ pub fn when(unix: i64, now: i64) -> String {
     }
 }
 
+/// The day something changed: "Today", "Yesterday", "12 Dec", or "12 Dec 24" for other years.
+pub fn day(unix: i64, now: i64) -> String {
+    use windows::Win32::{Storage::FileSystem::FileTimeToLocalFileTime, System::Time::{FileTimeToSystemTime, SystemTimeToFileTime}};
+    if unix <= 0 { return String::new() }
+    let local = |u: i64| unsafe {
+        let n = (u + 11_644_473_600) as u64 * 10_000_000;
+        let (mut l, mut s) = Default::default();
+        let _ = FileTimeToLocalFileTime(&FILETIME { dwLowDateTime: n as u32, dwHighDateTime: (n >> 32) as u32 }, &mut l);
+        let _ = FileTimeToSystemTime(&l, &mut s);
+        s
+    };
+    let number = |s: &SYSTEMTIME| unsafe {
+        let mut f = FILETIME::default();
+        let _ = SystemTimeToFileTime(&SYSTEMTIME { wYear: s.wYear, wMonth: s.wMonth, wDay: s.wDay, ..Default::default() }, &mut f);
+        (((f.dwHighDateTime as u64) << 32 | f.dwLowDateTime as u64) / 864_000_000_000) as i64
+    };
+    let (a, b): (SYSTEMTIME, SYSTEMTIME) = (local(unix), local(now));
+    match number(&b) - number(&a) {
+        0 => "Today".into(),
+        1 => "Yesterday".into(),
+        _ => unsafe { text(|o| GetDateFormatEx(PCWSTR::null(), ENUM_DATE_FORMATS_FLAGS(0), Some(&a), if a.wYear == b.wYear { w!("d MMM") } else { w!("d MMM yy") }, o, PCWSTR::null())) },
+    }
+}
+
 /// The keyboard language of the window in front, as Windows abbreviates it.
 pub fn language() -> String {
     unsafe {
