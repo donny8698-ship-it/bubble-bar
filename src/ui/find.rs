@@ -1,5 +1,5 @@
 //! Search: apps, settings and every file on the PC, in a window with the rest of the screen dimmed.
-use super::{menu::Item as Entry, start::{SETTINGS, clipboard}, state::*, *};
+use super::{menu::Item as Entry, start::{SETTINGS, clipboard}, rail::{self, Pull, Rail}, state::*, *};
 use crate::{core::{anim::Spring, edit::Edit, names::{Only, Query, fold}, search}, win::{files::{self, Found, Hits}, glass::*, status::{self, Screen}, util::now}};
 use std::{cell::RefCell, collections::HashMap, sync::{atomic::Ordering::Relaxed, mpsc::Sender}, time::Instant};
 use windows::Win32::{Graphics::Direct2D::ID2D1Bitmap1, UI::Input::Ime::*};
@@ -54,6 +54,7 @@ pub struct Find {
     total: usize,
     sel: usize,
     scroll: Spring,
+    rail: Rail,
     hover: Option<Spot>,
     /// The contents as a picture, while the window changes size.
     held: Option<ID2D1Bitmap1>,
@@ -70,7 +71,7 @@ impl Find {
         let veil = Veil::new(&st.g, POP, (r.left, r.top), (r.right - r.left, r.bottom - r.top), st.theme.dark, st.look.motion)?;
         let (at, size) = Self::spot(&screen);
         let glass = Glass::new(&st.g, POP, w!("Search"), at, size, screen.scale, WINDOW_EX_STYLE(0))?;
-        let f = Self { glass, veil, made: (st.theme.dark, st.look.motion), screen, open: false, show: Spring::new(0.0, 7.0, 0.95), edit: Edit::default(), half: 0, blink: Instant::now(), half_drawn: 0, look: Look::Everything, icons: false, ask, asked: 0, waiting: false, then: None, rows: vec![], files: vec![], total: 0, sel: 0, scroll: Spring::new(0.0, 3.4, 0.98), hover: None, held: None, said: "", lines: Default::default(), dirty: false };
+        let f = Self { glass, veil, made: (st.theme.dark, st.look.motion), screen, open: false, show: Spring::new(0.0, 7.0, 0.95), edit: Edit::default(), half: 0, blink: Instant::now(), half_drawn: 0, look: Look::Everything, icons: false, ask, asked: 0, waiting: false, then: None, rows: vec![], files: vec![], total: 0, sel: 0, scroll: Spring::new(0.0, 3.4, 0.98), rail: Rail::default(), hover: None, held: None, said: "", lines: Default::default(), dirty: false };
         super::solid(f.glass.hwnd, f.glass.scale, Some(&[f.panel()]));
         Ok(f)
     }
@@ -140,6 +141,7 @@ impl Find {
         if !self.open { return }
         self.open = false;
         self.then = None;
+        self.rail.let_go();
         self.show.target = 0.0;
         self.held = None;
         self.dirty = true;
@@ -330,11 +332,7 @@ impl Find {
             let s = if files::LISTING.load(Relaxed) { "Nothing yet. Your files are still being listed." } else if q.trim().is_empty() { "Nothing here." } else if self.look == Look::Everything { "Nothing matches. Check the spelling." } else { "Nothing matches. Check the spelling, or choose Everything." };
             d.text(s, Rect::new(l.x + 12.0, l.y + 14.0, l.w - 24.0, 40.0), 13.0, false, t.dim, Align::Center);
         }
-        let long = self.long();
-        if long > l.h {
-            let h = (l.h * l.h / long).max(30.0);
-            d.fill(Rect::new(l.x + l.w - 5.0, l.y + 3.0 + (l.h - h - 6.0) * scroll / (long - l.h), 3.0, h), 1.5, t.line.fade(1.8));
-        }
+        self.rail.draw(d, t, l, self.long(), scroll);
         self.about(d, st);
         // the foot
         line(Rect::new(p.x, p.y + p.h - FOOT, p.w, 1.0));
@@ -407,6 +405,7 @@ impl Find {
         let b = self.buttons();
         if !self.rows.is_empty() { if b[0].has(x, y) { return Some(Spot::Open) }
             if b[1].has(x, y) { return Some(Spot::Reveal) } }
+        if rail::over(self.list(), self.long(), x, y) { return None }
         if self.list().has(x, y) { return (0..self.rows.len()).find(|i| self.place(*i).has(x, y + self.scroll.pos)).map(Spot::Row) }
         let m = self.middle();
         self.side().into_iter().find(|(_, r)| r.has(x, y) && r.y + r.h <= m.y + m.h).map(|(i, _)| Spot::Look(LOOKS[i].0))
@@ -415,6 +414,12 @@ impl Find {
     pub fn event(&mut self, e: &Ev, st: &State) -> Option<Act> {
         if !self.open { return None }
         let (x, y) = e.at(self.glass.scale);
+        let lit = self.rail.lit();
+        match self.rail.event(e, (x, y), self.list(), self.long(), self.scroll.pos) {
+            Pull::To(y, now) => { self.scroll_to(y, now); self.hover = None; self.touch(); return None }
+            Pull::Kept => { self.hover = None; self.touch(); return None }
+            Pull::No => if lit != self.rail.lit() { self.touch() },
+        }
         match e.msg {
             WM_MOUSEMOVE => { let h = self.at(x, y); if h != self.hover { self.hover = h; self.touch() } None }
             WM_MOUSELEAVE => { self.hover = None; self.touch(); None }

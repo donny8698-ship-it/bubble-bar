@@ -1,5 +1,5 @@
 //! The Start menu: pinned and most used apps, All Programs, places, search and power.
-use super::{state::*, *};
+use super::{rail::{self, Pull, Rail}, state::*, *};
 use crate::{core::{anim::Spring, edit::Edit, search, tree::{Node, letter}}, win::{glass::*, status::*}};
 use std::{collections::HashSet, time::Instant};
 use windows::Win32::{System::{DataExchange::*, Memory::*}, UI::Input::Ime::*};
@@ -48,6 +48,7 @@ pub struct Start {
     rows: Vec<Row>,
     long: f32,
     scroll: Spring,
+    rail: Rail,
     unfolded: HashSet<String>,
     edit: Edit,
     /// The first half of a character that arrives in two.
@@ -66,7 +67,7 @@ impl Start {
     pub fn new(st: &State, screen: Screen, lift: f32) -> Result<Self> {
         let (at, size, h) = Self::spot(&screen, 12.0, lift);
         let glass = Glass::new(&st.g, POP, w!("Start"), at, size, screen.scale, WINDOW_EX_STYLE(0))?;
-        let s = Self { glass, screen, lift, h, open: false, show: Spring::new(0.0, 7.5, 0.95), view: View::Home, slide: (Instant::now(), 0.0), rows: vec![], long: 0.0, scroll: Spring::new(0.0, 3.4, 0.98), unfolded: HashSet::new(), edit: Edit::default(), half: 0, blink: Instant::now(), half_drawn: 0, hover: None, pick: None, held: None, dirty: true, shown_at: Instant::now() };
+        let s = Self { glass, screen, lift, h, open: false, show: Spring::new(0.0, 7.5, 0.95), view: View::Home, slide: (Instant::now(), 0.0), rows: vec![], long: 0.0, scroll: Spring::new(0.0, 3.4, 0.98), rail: Rail::default(), unfolded: HashSet::new(), edit: Edit::default(), half: 0, blink: Instant::now(), half_drawn: 0, hover: None, pick: None, held: None, dirty: true, shown_at: Instant::now() };
         s.outline();
         Ok(s)
     }
@@ -128,6 +129,7 @@ impl Start {
     pub fn hide(&mut self) {
         if !self.open { return }
         self.open = false;
+        self.rail.let_go();
         self.show.target = 0.0;
         self.dirty = true;
     }
@@ -272,11 +274,7 @@ impl Start {
                         }
                     }
                 }));
-                if self.long > list.h {
-                    let h = (list.h * list.h / self.long).max(30.0);
-                    let y = (list.h - h - 8.0) * scroll / (self.long - list.h);
-                    d.fill(Rect::new(list.x + list.w - 5.0, list.y + 4.0 + y, 3.0, h), 1.5, t.line.fade(1.8));
-                }
+                self.rail.draw(d, t, list, self.long, scroll);
                 d.fill(Rect::new(sheet.x, list.y + list.h, sheet.w, 1.0), 0.0, t.line);
                 if lit(Spot::Toggle) { d.fill(toggle, 9.0, t.hover) }
                 let back = self.view != View::Home;
@@ -324,6 +322,7 @@ impl Start {
 
     fn at(&self, x: f32, y: f32) -> Option<Spot> {
         let l = self.list();
+        if rail::over(l, self.long, x, y) { return None }
         if l.has(x, y) { return self.rows.iter().position(|r| r.picks() && Rect::new(l.x + 6.0, l.y + r.y - self.scroll.pos, l.w - 12.0, r.h).has(x, y)).map(Spot::Row) }
         if self.toggle().has(x, y) { return Some(Spot::Toggle) }
         let (p, m) = self.power();
@@ -334,6 +333,12 @@ impl Start {
 
     pub fn event(&mut self, e: &Ev, st: &State) -> Option<Act> {
         let (x, y) = e.at(self.glass.scale);
+        let lit = self.rail.lit();
+        match self.rail.event(e, (x, y), self.list(), self.long, self.scroll.pos) {
+            Pull::To(y, now) => { self.scroll_to(y, now); self.hover = None; self.dirty = true; return None }
+            Pull::Kept => { self.hover = None; self.dirty = true; return None }
+            Pull::No => if lit != self.rail.lit() { self.dirty = true },
+        }
         match e.msg {
             WM_MOUSEMOVE => { let h = self.at(x, y); if h != self.hover { self.hover = h; self.dirty = true } None }
             WM_MOUSELEAVE => { self.hover = None; self.dirty = true; None }

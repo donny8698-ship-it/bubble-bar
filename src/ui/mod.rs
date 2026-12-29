@@ -10,6 +10,7 @@ pub mod find;
 pub mod gauges;
 pub mod menu;
 pub mod preview;
+pub mod rail;
 pub mod start;
 pub mod state;
 
