@@ -1,0 +1,216 @@
+//! Tide: how much of each AI plan's limits is used, and when they reset.
+//! Everything comes from files already on this PC. Nothing here goes online or reads a sign-in.
+use serde_json::{Value, json};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Provider { Claude, ChatGpt, Gemini }
+
+impl Provider {
+    pub const ALL: [Provider; 3] = [Provider::Claude, Provider::ChatGpt, Provider::Gemini];
+    pub fn name(self) -> &'static str { ["Claude", "ChatGPT", "Gemini"][self as usize] }
+    pub fn key(self) -> &'static str { ["claude", "chatgpt", "gemini"][self as usize] }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Limit { pub used: f32, pub resets_at: Option<i64> }
+
+/// One reading. Times are Unix seconds.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Reading { pub read_at: i64, pub short: Option<Limit>, pub week: Option<Limit> }
+
+/// What may honestly be shown for a limit right now.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Shown { Fresh(f32), Stale(f32), Unknown }
+
+pub const STALE_AFTER: i64 = 30 * 60;
+pub const SHORT_LEN: i64 = 5 * 3600;
+pub const WEEK_LEN: i64 = 7 * 86400;
+
+pub fn shown(limit: Option<Limit>, read_at: i64, now: i64) -> Shown {
+    match limit {
+        None => Shown::Unknown,
+        // the limit has started again since this was read, so the old figure is wrong
+        Some(l) if l.resets_at.is_some_and(|r| r <= now) => Shown::Unknown,
+        // no reset time: trust it no longer than the shortest period
+        Some(l) if l.resets_at.is_none() && now - read_at > SHORT_LEN => Shown::Unknown,
+        Some(l) if now - read_at > STALE_AFTER => Shown::Stale(l.used),
+        Some(l) => Shown::Fresh(l.used),
+    }
+}
+
+/// Share of the period already gone, 0 to 100.
+pub fn passed(limit: Limit, len: i64, now: i64) -> Option<f32> {
+    let left = limit.resets_at? - now;
+    (0..=len).contains(&left).then(|| (len - left) as f32 * 100.0 / len as f32)
+}
+
+fn percent(v: Option<&Value>) -> Option<f32> {
+    let p = v?.as_f64()?;
+    (p.is_finite() && p >= 0.0).then(|| p.min(100.0) as f32)
+}
+fn reading(read_at: i64, short: Option<Limit>, week: Option<Limit>) -> Option<Reading> {
+    (short.is_some() || week.is_some()).then_some(Reading { read_at, short, week })
+}
+
+/// Claude Code's status line input (documented at code.claude.com/docs/en/statusline).
+pub fn parse_claude(text: &str, now: i64) -> Option<Reading> {
+    let v: Value = serde_json::from_str(text).ok()?;
+    let one = |k: &str| {
+        let w = v.get("rate_limits")?.get(k)?;
+        Some(Limit { used: percent(w.get("used_percentage"))?, resets_at: w.get("resets_at").and_then(Value::as_i64) })
+    };
+    reading(now, one("five_hour"), one("seven_day"))
+}
+
+/// One line of a Codex session file. The two windows are told apart by their length.
+pub fn parse_codex_line(line: &str) -> Option<Reading> {
+    if !line.contains("\"rate_limits\"") { return None }
+    let v: Value = serde_json::from_str(line).ok()?;
+    let r = v.get("payload").and_then(|p| p.get("rate_limits")).or_else(|| v.get("rate_limits"))?;
+    // other meters (single models, credits) share the format
+    if r.get("limit_id").and_then(Value::as_str).is_some_and(|i| i != "codex") { return None }
+    let at = unix(v.get("timestamp")?.as_str()?)?;
+    let (mut short, mut week) = (None, None);
+    for k in ["primary", "secondary"] {
+        let Some(w) = r.get(k) else { continue };
+        let Some(used) = percent(w.get("used_percent")) else { continue };
+        let l = Some(Limit { used, resets_at: w.get("resets_at").and_then(Value::as_i64) });
+        match w.get("window_minutes").and_then(Value::as_i64) { Some(300) => short = l, Some(10080) => week = l, _ => {} }
+    }
+    reading(at, short, week)
+}
+
+/// Google Antigravity's status line input (documented at antigravity.google/docs/cli/statusline).
+pub fn parse_antigravity(text: &str, now: i64) -> Option<Reading> {
+    let v: Value = serde_json::from_str(text).ok()?;
+    let (mut short, mut week) = (None, None);
+    for (id, q) in v.get("quota")?.as_object()? {
+        let id = id.to_lowercase();
+        if !id.starts_with("gemini") { continue }
+        let Some(left) = q.get("remaining_fraction").and_then(Value::as_f64).filter(|f| (0.0..=1.0).contains(f)) else { continue };
+        let l = Limit { used: ((1.0 - left) * 100.0) as f32, resets_at: q.get("reset_time").and_then(Value::as_str).and_then(unix) };
+        let slot = if id.contains("week") { &mut week } else if ["5h", "five", "hour"].iter().any(|k| id.contains(k)) { &mut short } else { continue };
+        // several model groups: the fullest one is the one that will stop you
+        if slot.is_none_or(|s: Limit| s.used < l.used) { *slot = Some(l) }
+    }
+    reading(now, short, week)
+}
+
+/// The small file `bubble-tide` leaves for the bar.
+pub fn save(r: &Reading) -> String {
+    let one = |l: Option<Limit>| l.map(|l| json!({"used": l.used, "resets_at": l.resets_at}));
+    json!({"v": 1, "read_at": r.read_at, "short": one(r.short), "week": one(r.week)}).to_string()
+}
+pub fn load(text: &str) -> Option<Reading> {
+    let v: Value = serde_json::from_str(text).ok()?;
+    if v.get("v")?.as_i64()? != 1 { return None }
+    let one = |k: &str| Some(Limit { used: percent(v.get(k)?.get("used"))?, resets_at: v.get(k)?.get("resets_at").and_then(Value::as_i64) });
+    reading(v.get("read_at")?.as_i64()?, one("short"), one("week"))
+}
+
+/// "2026-12-19T02:06:43.416Z" (or with an offset) to Unix seconds.
+pub fn unix(s: &str) -> Option<i64> {
+    let n = |r: std::ops::Range<usize>| s.get(r).filter(|x| x.bytes().all(|c| c.is_ascii_digit()))?.parse::<i64>().ok();
+    let (y, m, d, h, mi, sec) = (n(0..4)?, n(5..7)?, n(8..10)?, n(11..13)?, n(14..16)?, n(17..19)?);
+    if !(1..=12).contains(&m) || !(1..=31).contains(&d) || h > 23 || mi > 59 || sec > 60 { return None }
+    let rest = s.get(19..)?;
+    let zone = rest.trim_start_matches(|c: char| c == '.' || c.is_ascii_digit());
+    let off = match zone.as_bytes() {
+        b"" | b"Z" | b"z" => 0,
+        [sg @ (b'+' | b'-'), t @ ..] if t.len() == 5 => {
+            let t = std::str::from_utf8(t).ok()?;
+            let v = t.get(0..2)?.parse::<i64>().ok()? * 3600 + t.get(3..5)?.parse::<i64>().ok()? * 60;
+            if *sg == b'-' { -v } else { v }
+        }
+        _ => return None,
+    };
+    // days since 1970, Howard Hinnant's method
+    let y = if m <= 2 { y - 1 } else { y };
+    let (era, yoe) = (y.div_euclid(400), y.rem_euclid(400));
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+    let days = era * 146097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719468;
+    Some(days * 86400 + h * 3600 + mi * 60 + sec - off)
+}
+
+/// "2 h 41 min", "1 day 8 h", "under a minute"
+pub fn span(secs: i64) -> String {
+    let m = secs.max(0) / 60;
+    let (d, h, m) = (m / 1440, m / 60 % 24, m % 60);
+    let days = |d| if d == 1 { "1 day".to_string() } else { format!("{d} days") };
+    match (d, h, m) {
+        (0, 0, 0) => "under a minute".into(),
+        (0, 0, m) => format!("{m} min"),
+        (0, h, 0) => format!("{h} h"),
+        (0, h, m) => format!("{h} h {m} min"),
+        (d, 0, _) => days(d),
+        (d, h, _) => format!("{} {h} h", days(d)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    const T: i64 = 1_797_600_000;
+    #[test]
+    fn claude_fields() {
+        let r = parse_claude(r#"{"model":{},"rate_limits":{"five_hour":{"used_percentage":23.5,"resets_at":1797610000},"seven_day":{"used_percentage":41.2,"resets_at":1798000000}}}"#, T).unwrap();
+        assert_eq!(r.short, Some(Limit { used: 23.5, resets_at: Some(1797610000) }));
+        assert_eq!(r.week.unwrap().used, 41.2);
+        let one = parse_claude(r#"{"rate_limits":{"seven_day":{"used_percentage":4}}}"#, T).unwrap();
+        assert!(one.short.is_none() && one.week.unwrap().resets_at.is_none());
+    }
+    #[test]
+    fn codex_line() {
+        let l = r#"{"timestamp":"2026-12-19T02:06:43.416Z","type":"event_msg","payload":{"type":"token_count","rate_limits":{"limit_id":"codex","primary":{"used_percent":52.0,"window_minutes":300,"resets_at":1797659308},"secondary":{"used_percent":51.0,"window_minutes":10080,"resets_at":1797986901}}}}"#;
+        let r = parse_codex_line(l).unwrap();
+        assert_eq!((r.short.unwrap().used, r.week.unwrap().used), (52.0, 51.0));
+        assert_eq!(r.read_at, 1797646003);
+        // a plan with only a weekly limit sends it first
+        let w = parse_codex_line(&l.replace("300", "10080").replace("\"secondary\"", "\"x\"")).unwrap();
+        assert!(w.short.is_none() && w.week.unwrap().used == 52.0);
+        assert!(parse_codex_line(&l.replace("\"codex\"", "\"codex_other\"")).is_none());
+    }
+    #[test]
+    fn antigravity_turns_left_into_used() {
+        let r = parse_antigravity(r#"{"quota":{"gemini-weekly":{"remaining_fraction":0.9378,"reset_time":"2026-07-06T07:50:32Z"},"gemini-5h":{"remaining_fraction":0.25},"claude-weekly":{"remaining_fraction":0.0}}}"#, T).unwrap();
+        assert!((r.week.unwrap().used - 6.22).abs() < 0.01 && r.short.unwrap().used == 75.0);
+        assert_eq!(r.week.unwrap().resets_at, unix("2026-07-06T07:50:32Z"));
+    }
+    #[test]
+    fn broken_input_is_no_reading() {
+        let good = r#"{"timestamp":"2026-12-19T02:06:43Z","rate_limits":{"five_hour":{"used_percentage":5},"primary":{"used_percent":5,"window_minutes":300}},"quota":{"gemini-5h":{"remaining_fraction":0.5}}}"#;
+        assert!(parse_claude(good, T).is_some() && parse_codex_line(good).is_some() && parse_antigravity(good, T).is_some());
+        for n in 0..good.len() {
+            let s = &good[..n];
+            assert!(parse_claude(s, T).is_none() && parse_codex_line(s).is_none() && parse_antigravity(s, T).is_none() && load(s).is_none());
+        }
+        for bad in ["{}", "null", "[]", r#"{"rate_limits":null}"#, r#"{"rate_limits":{"five_hour":{"used_percentage":"9"}}}"#, r#"{"rate_limits":{"five_hour":{"used_percentage":-4}}}"#] {
+            assert!(parse_claude(bad, T).is_none(), "{bad}");
+        }
+        assert_eq!(parse_claude(r#"{"rate_limits":{"five_hour":{"used_percentage":140}}}"#, T).unwrap().short.unwrap().used, 100.0);
+    }
+    #[test]
+    fn honest_about_age() {
+        let l = Some(Limit { used: 40.0, resets_at: Some(T + 7200) });
+        assert_eq!(shown(l, T, T + 60), Shown::Fresh(40.0));
+        assert_eq!(shown(l, T, T + 1801), Shown::Stale(40.0));
+        assert_eq!(shown(l, T, T + 7200), Shown::Unknown);
+        assert_eq!(shown(None, T, T), Shown::Unknown);
+        let no_reset = Some(Limit { used: 40.0, resets_at: None });
+        assert_eq!(shown(no_reset, T, T + SHORT_LEN + 1), Shown::Unknown);
+    }
+    #[test]
+    fn save_and_load_agree() {
+        let r = Reading { read_at: T, short: Some(Limit { used: 3.0, resets_at: Some(T + 9) }), week: None };
+        assert_eq!(load(&save(&r)), Some(r));
+        assert!(load(r#"{"v":2,"read_at":1,"week":{"used":1}}"#).is_none());
+    }
+    #[test]
+    fn times() {
+        assert_eq!(unix("1970-01-01T00:00:00Z"), Some(0));
+        assert_eq!(unix("2024-02-29T12:00:00+08:00"), Some(1709179200));
+        for bad in ["", "2026", "2026-13-01T00:00:00Z", "2026-12-19 02:06", "2026-12-19T02:06:43 GMT", "２026-12-19T02:06:43Z"] { assert_eq!(unix(bad), None, "{bad}") }
+        assert_eq!(passed(Limit { used: 0.0, resets_at: Some(T + SHORT_LEN / 4) }, SHORT_LEN, T), Some(75.0));
+        assert_eq!([span(9660), span(115200), span(5), span(-5), span(86400), span(172800 + 3600)], ["2 h 41 min", "1 day 8 h", "under a minute", "under a minute", "1 day", "2 days 1 h"]);
+    }
+}

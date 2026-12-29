@@ -1,0 +1,9 @@
+//! Logic with no Windows calls in it, so all of it can be tested anywhere.
+pub mod anim;
+pub mod edit;
+pub mod layout;
+pub mod prefs;
+pub mod search;
+pub mod tide;
+pub mod trayproto;
+pub mod tree;

@@ -1,0 +1,131 @@
+//! Clock, keyboard language, volume, network, battery, theme and screens.
+use super::{meters, util::*};
+use windows::{
+    Networking::Connectivity::{NetworkConnectivityLevel, NetworkInformation},
+    Win32::{
+        Foundation::*, Globalization::*, Graphics::Gdi::*, Media::Audio::{Endpoints::IAudioEndpointVolume, *},
+        System::{Com::*, Power::*},
+        UI::{HiDpi::*, Input::KeyboardAndMouse::GetKeyboardLayout, WindowsAndMessaging::*},
+    },
+    core::*,
+};
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Screen { pub all: RECT, pub main: bool, pub scale: f32 }
+
+/// Main screen first, then left to right.
+pub fn screens() -> Vec<Screen> {
+    extern "system" fn each(m: HMONITOR, _: HDC, _: *mut RECT, l: LPARAM) -> BOOL { unsafe { (*(l.0 as *mut Vec<HMONITOR>)).push(m) }; true.into() }
+    let mut v: Vec<HMONITOR> = vec![];
+    unsafe { let _ = EnumDisplayMonitors(None, None, Some(each), LPARAM((&raw mut v) as isize)); }
+    let mut s: Vec<Screen> = v.into_iter().filter_map(|m| unsafe {
+        let mut i = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+        let (mut x, mut y) = (96, 96);
+        let _ = GetDpiForMonitor(m, MDT_EFFECTIVE_DPI, &mut x, &mut y);
+        GetMonitorInfoW(m, &mut i).as_bool().then_some(Screen { all: i.rcMonitor, main: i.dwFlags & 1 != 0, scale: x as f32 / 96.0 })
+    }).collect();
+    s.sort_by_key(|s| (!s.main, s.all.left, s.all.top));
+    s
+}
+
+fn text(f: impl Fn(Option<&mut [u16]>) -> i32) -> String {
+    let mut b = [0u16; 128];
+    let n = f(Some(&mut b));
+    String::from_utf16_lossy(&b[..(n.max(1) - 1) as usize])
+}
+/// `(time, short date, long date)` in the user's own formats.
+pub fn clock() -> (String, String, String) {
+    unsafe {
+        (text(|b| GetTimeFormatEx(PCWSTR::null(), TIME_NOSECONDS, None, PCWSTR::null(), b)),
+         text(|b| GetDateFormatEx(PCWSTR::null(), ENUM_DATE_FORMATS_FLAGS(0), None, w!("ddd d MMM"), b, PCWSTR::null())),
+         text(|b| GetDateFormatEx(PCWSTR::null(), DATE_LONGDATE, None, PCWSTR::null(), b, PCWSTR::null())))
+    }
+}
+/// A Unix time as local "5:20 PM", with the weekday when it is not today.
+pub fn when(unix: i64, now: i64) -> String {
+    use windows::Win32::{Storage::FileSystem::FileTimeToLocalFileTime, System::Time::FileTimeToSystemTime};
+    let local = |u: i64| unsafe {
+        let n = (u + 11_644_473_600) as u64 * 10_000_000;
+        let f = FILETIME { dwLowDateTime: n as u32, dwHighDateTime: (n >> 32) as u32 };
+        let (mut l, mut s) = Default::default();
+        let _ = FileTimeToLocalFileTime(&f, &mut l);
+        let _ = FileTimeToSystemTime(&l, &mut s);
+        s
+    };
+    let (a, b): (SYSTEMTIME, SYSTEMTIME) = (local(unix), local(now));
+    unsafe {
+        let t = text(|b| GetTimeFormatEx(PCWSTR::null(), TIME_NOSECONDS, Some(&a), PCWSTR::null(), b));
+        if (a.wYear, a.wMonth, a.wDay) == (b.wYear, b.wMonth, b.wDay) { return t }
+        let far = (unix - now).abs() > 6 * 86400;
+        let d = text(|b| GetDateFormatEx(PCWSTR::null(), ENUM_DATE_FORMATS_FLAGS(0), Some(&a), if far { w!("d MMM") } else { w!("ddd") }, b, PCWSTR::null()));
+        if far { d } else { format!("{d} {t}") }
+    }
+}
+
+/// The keyboard language of the window in front, as Windows abbreviates it.
+pub fn language() -> String {
+    unsafe {
+        let t = GetWindowThreadProcessId(GetForegroundWindow(), None);
+        let id = GetKeyboardLayout(t).0 as usize as u32 & 0xffff;
+        let s = text(|b| GetLocaleInfoW(id, LOCALE_SISO639LANGNAME2, b));
+        if s == "zho" { "中".into() } else { s.to_uppercase() }
+    }
+}
+
+#[derive(Default)]
+pub struct Volume(Option<IAudioEndpointVolume>, i64);
+impl Volume {
+    /// `(0 to 1, muted)`. Looks for the current device again every 10 seconds.
+    pub fn get(&mut self) -> Option<(f32, bool)> {
+        unsafe {
+            if now() - self.1 >= 10 {
+                self.1 = now();
+                self.0 = CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL).and_then(|e| e.GetDefaultAudioEndpoint(eRender, eMultimedia)).and_then(|d| d.Activate(CLSCTX_ALL, None)).ok();
+            }
+            let v = self.0.as_ref()?;
+            Some((v.GetMasterVolumeLevelScalar().ok()?, v.GetMute().ok()?.as_bool()))
+        }
+    }
+    pub fn nudge(&self, by: f32) { unsafe { if let Some(v) = &self.0 && let Ok(n) = v.GetMasterVolumeLevelScalar() { let _ = v.SetMasterVolumeLevelScalar((n + by).clamp(0.0, 1.0), std::ptr::null()); } } }
+    pub fn mute(&self) { unsafe { if let Some(v) = &self.0 && let Ok(m) = v.GetMute() { let _ = v.SetMute(!m.as_bool(), std::ptr::null()); } } }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Default)]
+pub enum Net { #[default] Unknown, None, Wired, Wifi(u8), NoInternet }
+pub fn network() -> Net {
+    let Ok(p) = NetworkInformation::GetInternetConnectionProfile() else { return Net::None };
+    if p.GetNetworkConnectivityLevel().is_ok_and(|l| l != NetworkConnectivityLevel::InternetAccess) { return Net::NoInternet }
+    if p.IsWlanConnectionProfile().unwrap_or(false) { Net::Wifi(p.GetSignalBars().and_then(|b| b.Value()).unwrap_or(4)) } else { Net::Wired }
+}
+
+/// `(percent, charging)`, or None on a PC without a battery.
+pub fn battery() -> Option<(u8, bool)> {
+    let mut s = SYSTEM_POWER_STATUS::default();
+    unsafe { GetSystemPowerStatus(&mut s).ok()? };
+    (s.BatteryFlag & 128 == 0 && s.BatteryLifePercent <= 100).then_some((s.BatteryLifePercent, s.ACLineStatus == 1))
+}
+
+const LOOK: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize";
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Look { pub light: bool, pub clear: bool, pub motion: bool }
+/// Set by `--light`, to see the light look without changing Windows.
+pub static LIGHT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+pub fn look() -> Look {
+    let mut on = BOOL(1);
+    unsafe { let _ = SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, Some((&raw mut on).cast()), SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0)); }
+    Look { light: LIGHT.load(std::sync::atomic::Ordering::Relaxed) || meters::reg_num(LOOK, "SystemUsesLightTheme") == Some(1), clear: meters::reg_num(LOOK, "EnableTransparency") != Some(0), motion: on.as_bool() }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn reads_this_pc_without_failing() {
+        let s = screens();
+        assert!(!s.is_empty() && s[0].main && s.iter().filter(|x| x.main).count() == 1);
+        let (t, d, l) = clock();
+        assert!(!t.is_empty() && !d.is_empty() && l.len() >= d.len());
+        assert!(!language().is_empty());
+        assert!(!when(now() + 60, now()).is_empty() && when(now() + 86400 * 30, now()) != when(now(), now()));
+    }
+}
