@@ -1,6 +1,6 @@
 //! Connects the usage figures to each AI company's own program on this PC, which is where people sign in.
-//! Bubble Bar never sees a password or a sign-in: it asks Codex for the limits, and lets Claude Code and
-//! Antigravity hand theirs to `bubble-tide` as a status line, the way each of them documents.
+//! Bubble Bar never sees a password or a sign-in: it asks Codex and Claude Code for the limits, and lets
+//! Claude Code and Antigravity hand theirs to `bubble-tide` as a status line, the way each of them documents.
 use super::{tidefiles, util::*};
 use crate::core::tide::{self, Provider, Reading};
 use serde_json::{Value, json};
@@ -24,7 +24,9 @@ pub enum Ask { Connect(Provider), Disconnect(Provider), /** The figures are bein
 
 const NO_WINDOW: u32 = 0x0800_0000;
 const NEW_CONSOLE: u32 = 0x10;
-/// How often ChatGPT's figures are asked for, and how old they may be when someone looks.
+/// Behind everything else the PC is doing.
+const QUIET: u32 = 0x4000;
+/// How often figures are asked for, and how old they may be when someone looks.
 const EVERY: Duration = Duration::from_secs(300);
 const RECENT: Duration = Duration::from_secs(60);
 
@@ -171,18 +173,66 @@ fn talk(c: &mut Child) -> Result<Reading, Trouble> {
     match v.get("result") { Some(r) => tide::parse_codex_limits(r, now()).ok_or(Trouble::NoLimits), None => Err(Trouble::Failed) }
 }
 
+/// Claude Code's status line stays silent in the desktop app, so once connected its `/usage` is asked for as well.
+/// Claude Code answers that itself: no model is used and nothing is counted.
+fn claude_limits(exe: &Path) -> Option<Reading> {
+    let mut c = Command::new(exe).args(["-p", "/usage", "--output-format", "stream-json", "--verbose", "--no-session-persistence", "--setting-sources", "", "--strict-mcp-config", "--tools", ""])
+        .env("DISABLE_AUTOUPDATER", "1").current_dir(data_dir()).creation_flags(NO_WINDOW | QUIET).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().ok()?;
+    let from = c.stdout.take()?;
+    let (tell, heard) = channel();
+    std::thread::spawn(move || for l in BufReader::new(from).lines().map_while(Result::ok) { if tell.send(l).is_err() { break } });
+    let end = Instant::now() + Duration::from_secs(45);
+    let mut got = None;
+    // until it has finished by itself
+    while let Ok(l) = heard.recv_timeout(end.saturating_duration_since(Instant::now())) { got = got.or_else(|| tide::parse_claude_report(&l, now())) }
+    end_all(&mut c);
+    got
+}
+/// Older versions have no such report, and might take the word for a question to Claude.
+fn reports(version: &str) -> bool {
+    let mut n = version.split(|c: char| !c.is_ascii_digit()).map_while(|x| x.parse::<u32>().ok());
+    (n.next(), n.next(), n.next()) >= (Some(2), Some(1), Some(273))
+}
+fn can_report(exe: &Path) -> bool {
+    Command::new(exe).arg("--version").env("DISABLE_AUTOUPDATER", "1").current_dir(data_dir()).creation_flags(NO_WINDOW | QUIET).stdin(Stdio::null()).stderr(Stdio::null()).output().is_ok_and(|o| reports(&String::from_utf8_lossy(&o.stdout)))
+}
+/// Keeps Claude's figures recent for as long as it is connected. `look` hears when someone looks at them.
+fn watch_claude(look: Receiver<()>) {
+    let (mut tried, mut able): (Option<Instant>, Option<std::time::SystemTime>) = (None, None);
+    let mut most = EVERY;
+    loop {
+        let old = |d: Duration| tried.is_none_or(|t| t.elapsed() >= d) && tidefiles::read(Provider::Claude).is_none_or(|r| now() - r.read_at >= d.as_secs() as i64);
+        if state(Provider::Claude) == Link::On && old(most) && let Some(exe) = find(Provider::Claude) {
+            tried = Some(Instant::now());
+            // asked again only when the program has been updated
+            let made = exe.metadata().and_then(|m| m.modified()).ok();
+            if able.is_none() || able != made { able = can_report(&exe).then_some(made).flatten() }
+            // someone may have disconnected meanwhile
+            if able.is_some() && let Some(r) = claude_limits(&exe) && state(Provider::Claude) == Link::On {
+                let f = tidefiles::saved(Provider::Claude);
+                if let Some(d) = f.parent() { let _ = std::fs::create_dir_all(d); }
+                let _ = write_whole(&f, &tide::save(&r));
+            }
+        }
+        most = match look.recv_timeout(Duration::from_secs(60)) { Ok(()) => RECENT, Err(RecvTimeoutError::Timeout) => EVERY, Err(_) => return };
+    }
+}
+
 pub fn start(tell: Sender<[Link; 3]>, wake: Wake) -> Sender<Ask> {
     let (ask, asked) = channel();
-    std::thread::spawn(move || run(asked, |l| { let ok = tell.send(l).is_ok(); wake.now(); ok }));
+    let (poke, look) = channel();
+    std::thread::spawn(move || watch_claude(look));
+    std::thread::spawn(move || run(asked, poke, |l| { let ok = tell.send(l).is_ok(); wake.now(); ok }));
     ask
 }
-fn run(asked: Receiver<Ask>, say: impl Fn([Link; 3]) -> bool) {
+fn run(asked: Receiver<Ask>, poke: Sender<()>, say: impl Fn([Link; 3]) -> bool) {
     let mut links = Provider::ALL.map(state);
     let mut read: Option<Instant> = None;
     loop {
         if links[1] == Link::On && read.is_none_or(|t| t.elapsed() >= EVERY) { read = Some(Instant::now()); links[1] = fresh() }
         if !say(links.clone()) { return }
         let ask = match asked.recv_timeout(if links[1] == Link::On { EVERY } else { Duration::from_secs(3600) }) { Ok(a) => a, Err(RecvTimeoutError::Timeout) => continue, Err(_) => return };
+        if matches!(ask, Ask::Look | Ask::Connect(Provider::Claude)) { let _ = poke.send(()); }
         match ask {
             Ask::Look => {
                 for p in [Provider::Claude, Provider::Gemini] { let s = state(p); if s != Link::Off || !matches!(links[p as usize], Link::Failed(_)) { links[p as usize] = s } }
@@ -277,6 +327,19 @@ mod tests {
         // order and spacing of the rest survive
         assert!(edit("{\"b\":1,  \"a\":2}", Some(&line)).unwrap().ends_with("\"b\":1,  \"a\":2}"));
         for bad in ["[]", "{", "{\"a\": 1,}", "// words\n{}"] { assert!(edit(bad, Some(&line)).is_none(), "{bad}") }
+    }
+    #[test]
+    fn claude_is_asked_only_when_it_can_answer() {
+        for ok in ["2.1.273 (Claude Code)", "2.1.358 (Claude Code)", "2.2.0", "3.0.1"] { assert!(reports(ok), "{ok}") }
+        for no in ["2.1.272 (Claude Code)", "2.0.999", "1.9.900", "", "what?", "2.1"] { assert!(!reports(no), "{no}") }
+        let report = r#"{"type":"assistant","usage_report":{"rate_limits":{"limits":[{"kind":"session","percent":93,"resets_at":null}]}}}"#;
+        for (n, lines, want) in [("claude-ok", vec!["{\"type\":\"system\"}", "not json", report, "{\"type\":\"result\"}"], Some(93.0)), ("claude-out", vec!["{\"type\":\"result\"}"], None)] {
+            let f = pretend(n, &lines);
+            assert_eq!(claude_limits(&f).and_then(|r| r.short).map(|l| l.used), want, "{n}");
+            assert!(!can_report(&f));
+            std::fs::remove_dir_all(f.parent().unwrap()).unwrap();
+        }
+        assert!(claude_limits(Path::new("C:\\none\\claude.exe")).is_none());
     }
     /// A stand-in for Codex, saying what it is given.
     fn pretend(name: &str, lines: &[&str]) -> PathBuf {

@@ -72,6 +72,19 @@ pub fn parse_claude(text: &str, now: i64) -> Option<Reading> {
     reading(now, one("five_hour"), one("seven_day"))
 }
 
+/// The report Claude Code gives for `/usage` (`usage_report`, documented at code.claude.com/docs/en/agent-sdk/typescript).
+pub fn parse_claude_report(line: &str, now: i64) -> Option<Reading> {
+    if !line.contains("\"usage_report\"") { return None }
+    let v: Value = serde_json::from_str(line).ok()?;
+    let all = v.pointer("/usage_report/rate_limits/limits")?.as_array()?;
+    let one = |kind: &str| {
+        // a limit for one model only is a kind of its own
+        let l = all.iter().find(|l| l.get("kind").and_then(Value::as_str) == Some(kind))?;
+        Some(Limit { used: percent(l.get("percent"))?, resets_at: l.get("resets_at").and_then(Value::as_str).and_then(unix) })
+    };
+    reading(now, one("session"), one("weekly_all"))
+}
+
 /// One line of a Codex session file. The two windows are told apart by their length.
 pub fn parse_codex_line(line: &str) -> Option<Reading> {
     if !line.contains("\"rate_limits\"") { return None }
@@ -178,6 +191,16 @@ mod tests {
         assert_eq!(r.week.unwrap().used, 41.2);
         let one = parse_claude(r#"{"rate_limits":{"seven_day":{"used_percentage":4}}}"#, T).unwrap();
         assert!(one.short.is_none() && one.week.unwrap().resets_at.is_none());
+    }
+    #[test]
+    fn claude_report() {
+        let l = r#"{"type":"assistant","usage_report":{"session":{"total_cost_usd":0},"rate_limits":{"limits":[{"kind":"weekly_scoped","percent":22,"resets_at":"2027-01-06T15:00:00+00:00","scope":{"model":{"display_name":"X"}}},{"kind":"session","percent":93,"resets_at":"2026-12-31T19:30:00+00:00","scope":null},{"kind":"weekly_all","percent":14,"resets_at":null}]}}}"#;
+        let r = parse_claude_report(l, T).unwrap();
+        assert_eq!((r.read_at, r.short), (T, Some(Limit { used: 93.0, resets_at: unix("2026-12-31T19:30:00Z") })));
+        assert_eq!(r.week, Some(Limit { used: 14.0, resets_at: None }));
+        for n in 0..l.len() { assert!(parse_claude_report(&l[..n], T).is_none()) }
+        // signed out, or paying by use
+        for bad in [r#"{"usage_report":{"rate_limits":null}}"#, r#"{"usage_report":{"rate_limits":{"limits":[]}}}"#, r#"{"text":"usage_report"}"#] { assert!(parse_claude_report(bad, T).is_none(), "{bad}") }
     }
     #[test]
     fn codex_line() {

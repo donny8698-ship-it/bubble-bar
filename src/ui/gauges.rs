@@ -193,7 +193,7 @@ fn tide(st: &State, p: Provider, t: i64) -> Side {
         Link::Busy => vec![ask("Cancel", Ask::Disconnect(p))],
         Link::Failed(_) => vec![ask("Try again", Ask::Connect(p))],
         Link::Missing => vec![(format!("Get {who}"), Act::Open(connect::page(p).into()))],
-        // these two only tell their figures while they run in a terminal
+        // these two are signed in to in a terminal
         Link::On if p != Provider::ChatGpt => vec![ask(&format!("Open {who}"), Ask::Connect(p)), ask("Disconnect", Ask::Disconnect(p))],
         Link::On => vec![ask("Disconnect", Ask::Disconnect(p))],
         Link::Taken => vec![],
@@ -211,6 +211,7 @@ fn tide(st: &State, p: Provider, t: i64) -> Side {
             Link::Missing => format!("The figures come from {who}, a program from {}. It is not on this PC yet.", ["Anthropic", "OpenAI", "Google"][p as usize]),
             Link::Taken => format!("{who} already has a status line from something else, so it was left alone. To see its limits here, remove that one first."),
             Link::On if p == Provider::ChatGpt => "Connected. Waiting for the first figures.".into(),
+            Link::On if p == Provider::Claude => format!("Connected. The figures appear here within a minute or two, once you are signed in to {who} in its own window."),
             Link::On => format!("Connected. Sign in to {who} in its own window and send it a message. The figures appear here then."),
             _ if p == Provider::ChatGpt => "You sign in on OpenAI's own page in your browser. Bubble Bar never sees your password, and asks only for your limits.".into(),
             _ => format!("This adds one line to {who}'s settings and opens it, so you can sign in there. Bubble Bar never sees your password."),

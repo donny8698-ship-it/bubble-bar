@@ -8,7 +8,7 @@ Bubble Bar replaces the Windows 11 taskbar with a short row of glass pills, and 
 
 > **This is an early version.** It has been tested on one PC, at 100% scaling. It uses parts of Windows that Microsoft does not document, so a Windows update may break it. If that happens, see [Getting your taskbar back](#getting-your-taskbar-back).
 
-Bubble Bar uses no internet connection itself, needs no administrator rights and changes no Windows files. If you connect ChatGPT, OpenAI's Codex program goes online to fetch your limits.
+Bubble Bar uses no internet connection itself, needs no administrator rights and changes no Windows files. If you connect ChatGPT or Claude, that company's own program goes online to fetch your limits.
 
 ## Along the bar, left to right
 
@@ -57,7 +57,7 @@ Click the two circles, choose a company and press the blue button. You sign in t
 | | Where the figures come from | Good to know |
 |---|---|---|
 | ChatGPT | [Codex](https://learn.chatgpt.com/docs/app-server), asked every five minutes | The sign-in is Codex's own and opens OpenAI's page in your browser. |
-| Claude | Claude Code's [status line](https://code.claude.com/docs/en/statusline) | Figures change only while Claude Code runs in a terminal, not in the desktop app. |
+| Claude | Claude Code, asked for its `/usage` every five minutes, and its [status line](https://code.claude.com/docs/en/statusline) | Also counts what you use in the desktop app and on the web. Asking uses none of your limit. Needs Claude Code 2.1.273 or later. |
 | Gemini | Google Antigravity's [status line](https://antigravity.google/docs/cli/statusline) | Tested with sample data only. |
 
 For Claude and Gemini, the button adds one entry, `statusLine`, to that program's settings file. If you already have a status line, yours is left alone. **Disconnect**, or uninstalling Bubble Bar, takes ours out again.
