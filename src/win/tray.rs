@@ -32,7 +32,7 @@ fn run() -> Result<()> {
         front(h);
         lend(h);
         SetTimer(Some(h), 1, 500, None);
-        REAL.set(taskbar::bars().first().map_or(0, |b| b.0 as isize));
+        REAL.set(taskbar::main().map_or(0, |b| b.0 as isize));
         ask_again();
         // some programs are slow to answer, or start with us at sign-in
         for (id, s) in [(2, 3), (3, 12), (4, 40)] { SetTimer(Some(h), id, s * 1000, None); }
@@ -44,7 +44,7 @@ fn run() -> Result<()> {
 /// Programs showing progress or badges look up Explorer's button list through this property,
 /// on whichever tray window they find first. Lending it to ours keeps those calls going to Explorer.
 fn lend(h: HWND) {
-    let Some(real) = taskbar::bars().first().copied() else { return };
+    let Some(real) = taskbar::main() else { return };
     unsafe {
         // programs also look here to place their menus; the window itself is never shown
         let (mut r, mut o) = (RECT::default(), RECT::default());
@@ -70,7 +70,7 @@ extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
                     // Explorer's window must not get back in front of ours, or requests go straight to it
                     if FindWindowW(w!("Shell_TrayWnd"), None).ok() != Some(h) { front(h) }
                     // Explorer has restarted: programs gave their icons to its new taskbar, so ask again
-                    let real = taskbar::bars().first().map_or(0, |b| b.0 as isize);
+                    let real = taskbar::main().map_or(0, |b| b.0 as isize);
                     if real != 0 && REAL.replace(real) != real {
                         front(h);
                         for (id, ms) in [(5, 1000), (6, 5000)] { SetTimer(Some(h), id, ms, None); }
@@ -87,7 +87,7 @@ extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     }
 }
 unsafe fn forward(m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
-    let Some(real) = taskbar::bars().first().copied() else { return LRESULT(0) };
+    let Some(real) = taskbar::main() else { return LRESULT(0) };
     let mut o = 0usize;
     unsafe { if SendMessageTimeoutW(real, m, w, l, SMTO_ABORTIFHUNG, 1500, Some(&mut o)).0 != 0 { LRESULT(o as isize) } else { LRESULT(0) } }
 }
@@ -142,7 +142,8 @@ fn sweep() {
         h.icons.retain(|_, i| i.hwnd == 0 || unsafe { IsWindow(Some(hwnd(i.hwnd as i32 as isize))).as_bool() });
         if h.dirty || h.icons.len() != n {
             h.dirty = false;
-            let mut v: Vec<_> = h.icons.values().filter(|i| !i.hidden && i.image.is_some()).cloned().collect();
+            // one that blinks has no picture half of the time, and keeps its place meanwhile
+            let mut v: Vec<_> = h.icons.values().filter(|i| !i.hidden && i.image_no > 0).cloned().collect();
             // by program first, so the order is the same each time the bar starts
             v.sort_by_cached_key(|i| (i.exe.to_lowercase(), i.uid, i.order));
             if h.send.send(v).is_ok() { h.wake.now() }
@@ -151,7 +152,7 @@ fn sweep() {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Click { Left, Double, Right, Middle, Hover, Leave }
+pub enum Click { Left, Double, Right, Middle }
 
 /// Passes a click to the program that owns the icon, in the form its version expects.
 pub fn click(i: &Icon, c: Click, x: i32, y: i32) {
@@ -163,14 +164,12 @@ pub fn click(i: &Icon, c: Click, x: i32, y: i32) {
         let _ = SendNotifyMessageW(h, i.callback, WPARAM(w), LPARAM(l));
     };
     if i.callback == 0 { return }
-    unsafe { if !matches!(c, Click::Hover | Click::Leave) { let _ = AllowSetForegroundWindow(pid_of(h)); } }
+    unsafe { let _ = AllowSetForegroundWindow(pid_of(h)); }
     match c {
         Click::Left => { post(WM_LBUTTONDOWN); post(WM_LBUTTONUP); if i.version >= 3 { post(NIN_SELECT) } }
         Click::Double => { post(WM_LBUTTONDBLCLK); post(WM_LBUTTONUP) }
         Click::Right => { post(WM_RBUTTONDOWN); post(WM_RBUTTONUP); if i.version >= 3 { post(WM_CONTEXTMENU) } }
         Click::Middle => { post(WM_MBUTTONDOWN); post(WM_MBUTTONUP) }
-        Click::Hover => { post(WM_MOUSEMOVE); if i.version >= 4 { post(NIN_POPUPOPEN) } }
-        Click::Leave => if i.version >= 4 { post(NIN_POPUPCLOSE) },
     }
 }
 

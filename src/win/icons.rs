@@ -6,10 +6,11 @@ use windows::{Win32::{Foundation::*, Graphics::Gdi::*, UI::{Shell::*, WindowsAnd
 pub struct Image { pub w: u32, pub h: u32, pub px: Vec<u8> }
 
 /// What a picture, film or document shows, when Windows can make a small picture of it.
-pub fn large(path: &str, size: i32) -> Option<Image> {
+pub fn large(path: &str, size: i32) -> Option<Image> { image(path, size, SIIGBF_THUMBNAILONLY) }
+fn image(name: &str, size: i32, how: SIIGBF) -> Option<Image> {
     unsafe {
-        let f: IShellItemImageFactory = SHCreateItemFromParsingName(PCWSTR(wide(path).as_ptr()), None).ok()?;
-        let b = f.GetImage(SIZE { cx: size, cy: size }, SIIGBF_THUMBNAILONLY).ok()?;
+        let f: IShellItemImageFactory = SHCreateItemFromParsingName(PCWSTR(wide(name).as_ptr()), None).ok()?;
+        let b = f.GetImage(SIZE { cx: size, cy: size }, how).ok()?;
         let i = from_bitmap(b);
         let _ = DeleteObject(b.into());
         i
@@ -31,16 +32,8 @@ pub fn load(key: &str, size: i32) -> Option<Image> {
     [48, 32].into_iter().filter(|s| *s < size).filter_map(|s| load_at(key, s)).find(|i| !framed(i)).or(Some(i))
 }
 fn load_at(key: &str, size: i32) -> Option<Image> {
-    let try_one = |name: String| -> Option<Image> {
-        unsafe {
-            let f: IShellItemImageFactory = SHCreateItemFromParsingName(PCWSTR(wide(&name).as_ptr()), None).ok()?;
-            let b = f.GetImage(SIZE { cx: size, cy: size }, SIIGBF_ICONONLY | SIIGBF_BIGGERSIZEOK).ok()?;
-            let i = from_bitmap(b);
-            let _ = DeleteObject(b.into());
-            i
-        }
-    };
-    if key.get(1..3) == Some(":\\") || key.starts_with("\\\\") || key.starts_with("::") || key.starts_with("shell:") { try_one(key.into()) } else { try_one(format!("shell:AppsFolder\\{key}")) }
+    let path = key.get(1..3) == Some(":\\") || key.starts_with("\\\\") || key.starts_with("::") || key.starts_with("shell:");
+    image(&if path { key.into() } else { format!("shell:AppsFolder\\{key}") }, size, SIIGBF_ICONONLY | SIIGBF_BIGGERSIZEOK)
 }
 
 fn pixels(b: HBITMAP) -> Option<Image> {

@@ -4,7 +4,8 @@ use windows::{
     Networking::Connectivity::{NetworkConnectivityLevel, NetworkInformation},
     Win32::{
         Foundation::*, Globalization::*, Graphics::Gdi::*, Media::Audio::{Endpoints::IAudioEndpointVolume, *},
-        System::{Com::*, Power::*},
+        Storage::FileSystem::FileTimeToLocalFileTime,
+        System::{Com::*, Power::*, Time::{FileTimeToSystemTime, SystemTimeToFileTime}},
         UI::{HiDpi::*, Input::KeyboardAndMouse::GetKeyboardLayout, WindowsAndMessaging::*},
     },
     core::*,
@@ -12,6 +13,11 @@ use windows::{
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Screen { pub all: RECT, pub main: bool, pub scale: f32 }
+
+impl Screen {
+    /// Width and height in our units.
+    pub fn size(&self) -> (f32, f32) { ((self.all.right - self.all.left) as f32 / self.scale, (self.all.bottom - self.all.top) as f32 / self.scale) }
+}
 
 /// Main screen first, then left to right.
 pub fn screens() -> Vec<Screen> {
@@ -54,18 +60,18 @@ pub fn week_days() -> (u32, [String; 7]) {
     let first = get(LOCALE_IFIRSTDAYOFWEEK).parse::<u32>().unwrap_or(0) % 7;
     (first, std::array::from_fn(|i| get(LOCALE_SSHORTESTDAYNAME1 + (first + i as u32) % 7)))
 }
+fn local(unix: i64) -> SYSTEMTIME {
+    let n = (unix + 11_644_473_600) as u64 * 10_000_000;
+    let (mut l, mut s) = Default::default();
+    unsafe {
+        let _ = FileTimeToLocalFileTime(&FILETIME { dwLowDateTime: n as u32, dwHighDateTime: (n >> 32) as u32 }, &mut l);
+        let _ = FileTimeToSystemTime(&l, &mut s);
+    }
+    s
+}
 /// A Unix time as local "5:20 PM", with the weekday when it is not today.
 pub fn when(unix: i64, now: i64) -> String {
-    use windows::Win32::{Storage::FileSystem::FileTimeToLocalFileTime, System::Time::FileTimeToSystemTime};
-    let local = |u: i64| unsafe {
-        let n = (u + 11_644_473_600) as u64 * 10_000_000;
-        let f = FILETIME { dwLowDateTime: n as u32, dwHighDateTime: (n >> 32) as u32 };
-        let (mut l, mut s) = Default::default();
-        let _ = FileTimeToLocalFileTime(&f, &mut l);
-        let _ = FileTimeToSystemTime(&l, &mut s);
-        s
-    };
-    let (a, b): (SYSTEMTIME, SYSTEMTIME) = (local(unix), local(now));
+    let (a, b) = (local(unix), local(now));
     unsafe {
         let t = text(|b| GetTimeFormatEx(PCWSTR::null(), TIME_NOSECONDS, Some(&a), PCWSTR::null(), b));
         if (a.wYear, a.wMonth, a.wDay) == (b.wYear, b.wMonth, b.wDay) { return t }
@@ -77,21 +83,13 @@ pub fn when(unix: i64, now: i64) -> String {
 
 /// The day something changed: "Today", "Yesterday", "12 Dec", or "12 Dec 24" for other years.
 pub fn day(unix: i64, now: i64) -> String {
-    use windows::Win32::{Storage::FileSystem::FileTimeToLocalFileTime, System::Time::{FileTimeToSystemTime, SystemTimeToFileTime}};
     if unix <= 0 { return String::new() }
-    let local = |u: i64| unsafe {
-        let n = (u + 11_644_473_600) as u64 * 10_000_000;
-        let (mut l, mut s) = Default::default();
-        let _ = FileTimeToLocalFileTime(&FILETIME { dwLowDateTime: n as u32, dwHighDateTime: (n >> 32) as u32 }, &mut l);
-        let _ = FileTimeToSystemTime(&l, &mut s);
-        s
-    };
     let number = |s: &SYSTEMTIME| unsafe {
         let mut f = FILETIME::default();
         let _ = SystemTimeToFileTime(&SYSTEMTIME { wYear: s.wYear, wMonth: s.wMonth, wDay: s.wDay, ..Default::default() }, &mut f);
         (((f.dwHighDateTime as u64) << 32 | f.dwLowDateTime as u64) / 864_000_000_000) as i64
     };
-    let (a, b): (SYSTEMTIME, SYSTEMTIME) = (local(unix), local(now));
+    let (a, b) = (local(unix), local(now));
     match number(&b) - number(&a) {
         0 => "Today".into(),
         1 => "Yesterday".into(),

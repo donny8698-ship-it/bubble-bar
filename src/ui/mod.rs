@@ -15,11 +15,13 @@ pub mod start;
 pub mod state;
 
 use crate::win::{glass::Rect, util::hwnd};
-use std::{cell::RefCell, collections::{HashMap, VecDeque}};
-use windows::{Win32::{Foundation::*, Graphics::Gdi::*, System::LibraryLoader::GetModuleHandleW, UI::{Input::KeyboardAndMouse::*, WindowsAndMessaging::*}}, core::*};
+use std::{cell::RefCell, collections::{HashMap, VecDeque}, time::Instant};
+use windows::{Win32::{Foundation::*, Graphics::Gdi::*, System::LibraryLoader::GetModuleHandleW, UI::{Input::{Ime::*, KeyboardAndMouse::*}, WindowsAndMessaging::*}}, core::*};
 
 pub const WM_MOUSELEAVE: u32 = 0x02A3;
 pub const BAR: PCWSTR = w!("BubbleBar");
+/// Exists for as long as a Bubble Bar runs.
+pub const RUNNING: PCWSTR = w!("Local\\BubbleBar");
 pub const POP: PCWSTR = w!("BubbleBarPop");
 /// Sent with WM_CLOSE by `bubble-bar --quit`, so an ordinary Alt+F4 does not end the bar.
 pub const QUIT: usize = 0xB0BB1E;
@@ -42,6 +44,42 @@ thread_local! {
 }
 pub fn next_event() -> Option<Ev> { QUEUE.with_borrow_mut(|q| q.pop_front()) }
 pub fn is_taskbar_created(m: u32) -> bool { CREATED.with(|c| *c == m) }
+
+/// What typing in a box needs beside its text: the caret's blinking, and characters that arrive in two halves.
+pub struct Typing { since: Instant, drawn: u128, half: u16 }
+impl Default for Typing { fn default() -> Self { Self { since: Instant::now(), drawn: 0, half: 0 } } }
+impl Typing {
+    const BLINK: u128 = 530;
+    fn turn(&self) -> u128 { self.since.elapsed().as_millis() / Self::BLINK }
+    /// Something was typed: the caret shows at once and starts blinking anew.
+    pub fn now(&mut self) { self.since = Instant::now() }
+    pub fn lit(&self) -> bool { self.turn() % 2 == 0 }
+    pub fn drawn(&mut self) { self.drawn = self.turn() }
+    pub fn blinked(&self) -> bool { self.turn() != self.drawn }
+    /// Milliseconds until it blinks.
+    pub fn next_blink(&self) -> u32 { (Self::BLINK - self.since.elapsed().as_millis() % Self::BLINK) as u32 }
+    /// A character from WM_CHAR; none for the first half of an emoji or rare character.
+    pub fn letter(&mut self, c: u16) -> Option<String> {
+        if (0xD800..0xDC00).contains(&c) { self.half = c; return None }
+        let both = [std::mem::take(&mut self.half), c];
+        Some(String::from_utf16_lossy(if both[0] != 0 { &both } else { &both[1..] }))
+    }
+}
+/// Puts the window in which Chinese is typed at a point inside ours.
+pub fn place_ime(h: HWND, scale: f32, x: f32, y: f32) {
+    unsafe {
+        let i = ImmGetContext(h);
+        if i.is_invalid() { return }
+        let c = COMPOSITIONFORM { dwStyle: CFS_POINT, ptCurrentPos: POINT { x: (x * scale) as i32, y: (y * scale) as i32 }, ..Default::default() };
+        let _ = ImmSetCompositionWindow(i, &c);
+        let _ = ImmReleaseContext(h, i);
+    }
+}
+/// Whether Ctrl and Shift are down. The AltGr key of many keyboards counts as Ctrl with Alt; it types letters.
+pub fn held() -> (bool, bool) {
+    let down = |v: VIRTUAL_KEY| unsafe { GetKeyState(v.0 as i32) } < 0;
+    (down(VK_CONTROL) && !down(VK_MENU), down(VK_SHIFT))
+}
 
 /// Which parts of a window take the pointer; the rest lets it through. None: all of it.
 pub fn solid(h: HWND, scale: f32, parts: Option<&[Rect]>) {
@@ -114,7 +152,7 @@ pub fn focus(h: HWND) {
     unsafe {
         if GetForegroundWindow() == h { return }
         if !SetForegroundWindow(h).as_bool() || GetForegroundWindow() != h {
-            crate::win::shell::send(&[crate::win::shell::key(VIRTUAL_KEY(0xE8), false), crate::win::shell::key(VIRTUAL_KEY(0xE8), true)]);
+            crate::win::shell::claim_input();
             let _ = SetForegroundWindow(h);
         }
         let _ = SetFocus(Some(h));

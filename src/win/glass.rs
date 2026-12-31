@@ -363,10 +363,10 @@ impl Pen<'_> {
     pub fn fill(&self, r: Rect, radius: f32, c: Color) { unsafe { self.c.FillRoundedRectangle(&Self::rr(r, radius), self.brush(c)) } }
     pub fn fill_with(&self, r: Rect, radius: f32, b: &ID2D1LinearGradientBrush) { unsafe { self.c.FillRoundedRectangle(&Self::rr(r, radius), b) } }
     pub fn line(&self, r: Rect, radius: f32, width: f32, b: &ID2D1LinearGradientBrush) { unsafe { self.c.DrawRoundedRectangle(&Self::rr(r, radius), b, width, None) } }
+    /// An outline in one colour.
+    pub fn edge(&self, r: Rect, radius: f32, width: f32, c: Color) { unsafe { self.c.DrawRoundedRectangle(&Self::rr(r, radius), self.brush(c), width, None) } }
     pub fn fill_shape(&self, s: Shape, b: &ID2D1LinearGradientBrush) { unsafe { self.c.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: s.r.d2d(), radiusX: s.rx.min(s.r.w / 2.0), radiusY: s.ry.min(s.r.h / 2.0) }, b) } }
     /// Tint, sheen and the soft bright rim that make a shape read as glass.
-    pub fn glass(&self, r: Rect, radius: f32, t: &Theme) { self.skin(Shape::new(r, radius, 1.0), t) }
-    /// Like `glass`, with its own opacity and different roundness across and down.
     pub fn skin(&self, s: Shape, t: &Theme) {
         let r = s.r;
         let rr = |r: Rect, d: f32| D2D1_ROUNDED_RECT { rect: r.d2d(), radiusX: (s.rx - d).min(r.w / 2.0).max(0.0), radiusY: (s.ry - d).min(r.h / 2.0).max(0.0) };
@@ -403,28 +403,6 @@ impl Pen<'_> {
             f();
             if faded { self.c.PopLayer() }
             self.c.SetTransform(&self.base);
-        }
-    }
-    /// A round vessel filled to `level` (0 to 1) with two waves at `t` seconds.
-    pub fn water(&self, x: f32, y: f32, r: f32, level: f32, t: f32, c: Color) {
-        if level <= 0.0 { return }
-        let top = y + r - (2.0 * r * level.min(1.1)) - 5.0;
-        unsafe {
-            let Ok(clip) = self.g.factory.CreateEllipseGeometry(&D2D1_ELLIPSE { point: Vector2 { x, y }, radiusX: r - 1.5, radiusY: r - 1.5 }) else { return };
-            self.c.PushLayer(&D2D1_LAYER_PARAMETERS1 { contentBounds: EVERYWHERE, geometricMask: ManuallyDrop::new(clip.cast().ok()), maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, maskTransform: Matrix3x2::identity(), opacity: 1.0, ..Default::default() }, None);
-            for (speed, a) in [(-1.0 / 4.1, 0.42), (1.0 / 2.6, 0.62)] {
-                let Ok(p) = self.g.factory.CreatePathGeometry() else { break };
-                let Ok(s) = p.Open() else { break };
-                s.BeginFigure(Vector2 { x: x - r, y: y + r }, D2D1_FIGURE_BEGIN_FILLED);
-                for i in 0..=20 {
-                    let k = i as f32 / 20.0;
-                    s.AddLine(Vector2 { x: x - r + 2.0 * r * k, y: top + 5.0 + 2.5 * ((k * 2.0 + t * speed * 2.0) * std::f32::consts::TAU).sin() });
-                }
-                s.AddLine(Vector2 { x: x + r, y: y + r });
-                s.EndFigure(D2D1_FIGURE_END_CLOSED);
-                if s.Close().is_ok() { self.c.FillGeometry(&p, self.brush(c.fade(a)), None) }
-            }
-            self.c.PopLayer();
         }
     }
     pub fn text(&self, s: &str, r: Rect, size: f32, bold: bool, c: Color, a: Align) { self.put(s, r, size, bold, false, c, a) }

@@ -7,7 +7,10 @@ use windows::Win32::Graphics::Dwm::*;
 struct Card { win: isize, title: String, thumb: isize, size: (f32, f32) }
 impl Drop for Card { fn drop(&mut self) { if self.thumb != 0 { unsafe { let _ = DwmUnregisterThumbnail(self.thumb); } } } }
 
-pub struct Preview { pub glass: Glass, pub app: String, cards: Vec<Card>, born: Instant, on: Option<(usize, bool)>, pub dirty: bool, w: f32 }
+pub struct Preview { pub glass: Glass, pub app: String, cards: Vec<Card>, born: Instant, on: Option<(usize, bool)>, pub dirty: bool, w: f32,
+    /// The most windows there is room for.
+    fit: usize,
+}
 const M: f32 = 14.0;
 const CW: f32 = 208.0;
 const PIC: (f32, f32) = (192.0, 112.0);
@@ -16,9 +19,9 @@ const CH: f32 = 34.0 + PIC.1 + 12.0;
 impl Preview {
     pub fn new(st: &State, screen: Screen, app: &str, anchor: f32, lift: f32) -> Result<Option<Self>> {
         let Some(g) = st.group(app).filter(|g| !g.wins.is_empty()) else { return Ok(None) };
-        let sw = (screen.all.right - screen.all.left) as f32 / screen.scale;
-        let fit = ((sw - 40.0) / CW) as usize;
-        let n = g.wins.len().min(fit.max(1));
+        let sw = screen.size().0;
+        let fit = (((sw - 40.0) / CW) as usize).max(1);
+        let n = g.wins.len().min(fit);
         let w = n as f32 * CW + 8.0;
         let left = (anchor - w / 2.0).clamp(8.0, (sw - w - 8.0).max(8.0)) - M;
         let h = CH + 2.0 * M;
@@ -31,11 +34,11 @@ impl Preview {
             let s = if thumb != 0 { DwmQueryThumbnailSourceSize(thumb).unwrap_or_default() } else { Default::default() };
             Card { win: x.hwnd, title: x.title.clone(), thumb, size: (s.cx as f32, s.cy as f32) }
         }).collect();
-        Ok(Some(Self { glass, app: app.into(), cards, born: Instant::now(), on: None, dirty: true, w }))
+        Ok(Some(Self { glass, app: app.into(), cards, born: Instant::now(), on: None, dirty: true, w, fit }))
     }
     pub fn id(&self) -> isize { self.glass.hwnd.0 as isize }
     /// False once the windows shown are no longer the app's windows.
-    pub fn current(&self, st: &State) -> bool { st.group(&self.app).is_some_and(|g| !g.wins.is_empty() && self.cards.iter().all(|c| g.wins.iter().any(|w| w.hwnd == c.win)) && (g.wins.len() == self.cards.len() || g.wins.len() > self.cards.len() && self.cards.len() > 4)) }
+    pub fn current(&self, st: &State) -> bool { st.group(&self.app).is_some_and(|g| !g.wins.is_empty() && self.cards.iter().all(|c| g.wins.iter().any(|w| w.hwnd == c.win)) && self.cards.len() == g.wins.len().min(self.fit)) }
     fn card(i: usize) -> Rect { Rect::new(M + 4.0 + i as f32 * CW, M + 4.0, CW, CH - 8.0) }
     fn close(i: usize) -> Rect { let r = Self::card(i); Rect::new(r.x + r.w - 32.0, r.y + 3.0, 26.0, 24.0) }
 
@@ -92,7 +95,7 @@ impl Preview {
 }
 
 /// A name label.
-pub struct Tip { pub glass: Glass, text: String, size: (f32, f32), pub dirty: bool }
+pub struct Tip { pub glass: Glass, text: String, size: (f32, f32) }
 const TM: f32 = 8.0;
 impl Tip {
     /// `x`, `bottom`: middle of the lower edge, from the screen's top left in our units.
@@ -100,13 +103,13 @@ impl Tip {
         let text: String = text.lines().take(4).map(|l| l.chars().take(90).collect::<String>()).collect::<Vec<_>>().join("\n");
         let w = text.lines().map(|l| st.g.measure(l, 12.0, false)).fold(0.0, f32::max).ceil() + 24.0;
         let h = text.lines().count().max(1) as f32 * 17.0 + 13.0;
-        let sw = (screen.all.right - screen.all.left) as f32 / screen.scale;
+        let sw = screen.size().0;
         let left = (x - w / 2.0).clamp(6.0, (sw - w - 6.0).max(6.0)) - TM;
         let k = screen.scale;
         let at = (screen.all.left + (left * k) as i32, screen.all.top + ((bottom - h - TM) * k) as i32);
         let glass = Glass::new(&st.g, POP, w!("Name"), at, (w + 2.0 * TM, h + 2.0 * TM), k, WS_EX_NOACTIVATE | WS_EX_TRANSPARENT)?;
         super::solid(glass.hwnd, k, Some(&[]));
-        Ok(Self { glass, text, size: (w, h), dirty: true })
+        Ok(Self { glass, text, size: (w, h) })
     }
     pub fn draw(&mut self, st: &State) -> Result<()> {
         let s = Shape::new(Rect::new(TM, TM, self.size.0, self.size.1), 11.0, 1.0);
@@ -116,8 +119,6 @@ impl Tip {
             d.shadow(s, 6.0, 0.18);
             d.skin(s, &Theme { tint: t.tint.fade(1.3), ..*t });
             for (i, l) in self.text.lines().enumerate() { d.text(l, Rect::new(TM + 12.0, TM + 6.0 + 17.0 * i as f32, self.size.0, 17.0), 12.0, false, t.ink, Align::Left) }
-        })?;
-        self.dirty = false;
-        Ok(())
+        })
     }
 }

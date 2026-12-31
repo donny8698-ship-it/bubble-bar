@@ -144,12 +144,9 @@ pub fn widgets(d: &Pen, st: &State, r: Rect, by: i32, hover: Option<&Act>, say: 
     let q = tile(3, 3, y, LOW);
     let two = rings(st.prefs.choice(Choice::Rings));
     let p = st.provider();
-    let read = st.tide[p as usize];
-    let at = read.map_or(0, |r| r.read_at);
-    let [a, b] = crate::core::tide::pair(read);
-    let (s, w) = (gauges::figure(a.1, at), gauges::figure(b.1, at));
+    let [a, b] = gauges::limits(st);
     let l = &st.load;
-    for (i, (name, v, k)) in [("Processor".to_string(), (Some(l.cpu), 1.0), 0), ("Memory".into(), (Some(l.mem()), 1.0), 1), ("Drive C:".into(), (Some(l.disk()), 1.0), 2), (format!("{} {}", p.name(), a.0.to_lowercase()), s, 3), (format!("{} {}", p.name(), b.0.to_lowercase()), w, 3)].into_iter().enumerate() {
+    for (i, (name, v, k)) in [("Processor".to_string(), (Some(l.cpu), 1.0), 0), ("Memory".into(), (Some(l.mem()), 1.0), 1), ("Drive C:".into(), (Some(l.disk()), 1.0), 2), (format!("{} {}", p.name(), a.name.to_lowercase()), (a.v, a.fade), 3), (format!("{} {}", p.name(), b.name.to_lowercase()), (b.v, b.fade), 3)].into_iter().enumerate() {
         fuel(d, t, Rect::new(q.x + 16.0, q.y + 17.0 + i as f32 * 42.0, q.w - 32.0, 30.0), &name, v.0, level_color(two[k], v.0.unwrap_or(0.0), t).fade(v.1), "");
     }
 }

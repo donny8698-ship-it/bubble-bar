@@ -58,10 +58,11 @@ impl Images {
         let _ = self.ask.send(IconAsk { key: key.into(), exe: exe.into(), hwnd });
         None
     }
-    fn collect(&self, g: &Gfx) -> bool {
-        let mut any = false;
+    /// None when nothing has arrived, else whether the bar can be showing any of it.
+    fn collect(&self, g: &Gfx) -> Option<bool> {
+        let mut any = None;
         while let Ok((k, i)) = self.got.try_recv() {
-            any = true;
+            *any.get_or_insert(false) |= !["large:", "file:", "ext:"].iter().any(|x| k.starts_with(x));
             let b = i.and_then(|i| g.bitmap(i.w, i.h, &i.px).ok());
             if k.starts_with("large:") { let mut l = self.large.borrow_mut(); if l.0 == k { l.1 = b } } else { self.have.borrow_mut().insert(k, b); }
         }
@@ -171,7 +172,7 @@ impl State {
         for t in &mut self.tray { t.image = t.i.image.as_ref().and_then(|i| self.g.bitmap(i.w, i.h, &i.px).ok()) }
         Ok(())
     }
-    pub fn new_icons(&self) -> bool { self.images.collect(&self.g) }
+    pub fn new_icons(&self) -> Option<bool> { self.images.collect(&self.g) }
     pub fn set_look(&mut self, l: Look) -> bool { if l == self.look { return false } self.look = l; self.theme = theme(l, &self.prefs); true }
     pub fn set_prefs(&mut self, p: Prefs) { self.prefs = p; self.theme = theme(self.look, &p); self.regroup(); }
     pub fn files_apart(&self) -> bool { self.prefs.on(Switch::Files) }

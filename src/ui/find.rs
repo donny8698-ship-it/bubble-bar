@@ -1,11 +1,16 @@
 //! Search: apps, settings and every file on the PC, in a window with the rest of the screen dimmed.
-use super::{menu::Item as Entry, start::{SETTINGS, clipboard}, rail::{self, Pull, Rail}, state::*, *};
+use super::{menu::Item as Entry, start::{SETTINGS, clipboard, setting}, rail::{self, Pull, Rail}, state::*, *};
 use crate::{core::{anim::Spring, edit::Edit, names::{Only, Query, fold}, search}, win::{files::{self, Found, Hits}, glass::*, status::{self, Screen}, util::now}};
-use std::{cell::RefCell, collections::HashMap, sync::{atomic::Ordering::Relaxed, mpsc::Sender}, time::Instant};
-use windows::Win32::{Graphics::Direct2D::ID2D1Bitmap1, UI::Input::Ime::*};
+use std::{cell::RefCell, collections::HashMap, sync::{atomic::Ordering::Relaxed, mpsc::Sender}};
+use windows::Win32::Graphics::Direct2D::ID2D1Bitmap1;
 
 #[derive(Clone, Debug, PartialEq)]
-enum Item { App(usize), Setting(usize), File(Found) }
+enum Item {
+    /// By its id, so that a row stays right when the list of apps is read again.
+    App(String),
+    Setting(usize),
+    File(Found),
+}
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Look { Everything, Apps, Documents, Pictures, Videos, Folders, Settings, Desktop, Downloads, Pc }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -37,10 +42,7 @@ pub struct Find {
     pub open: bool,
     show: Spring,
     edit: Edit,
-    half: u16,
-    blink: Instant,
-    /// Which half of its blinking the caret was last drawn in.
-    half_drawn: u128,
+    typing: Typing,
     look: Look,
     icons: bool,
     ask: Sender<(u64, Query)>,
@@ -58,9 +60,9 @@ pub struct Find {
     hover: Option<Spot>,
     /// The contents as a picture, while the window changes size.
     held: Option<ID2D1Bitmap1>,
-    /// Names broken into lines, for the names on screen.
     /// Said at the foot until something else happens.
     said: &'static str,
+    /// Names broken into lines, for the names on screen.
     lines: RefCell<HashMap<(String, u32, bool), Vec<String>>>,
     pub dirty: bool,
 }
@@ -71,13 +73,13 @@ impl Find {
         let veil = Veil::new(&st.g, POP, (r.left, r.top), (r.right - r.left, r.bottom - r.top), st.theme.dark, st.look.motion)?;
         let (at, size) = Self::spot(&screen);
         let glass = Glass::new(&st.g, POP, w!("Search"), at, size, screen.scale, WINDOW_EX_STYLE(0))?;
-        let f = Self { glass, veil, made: (st.theme.dark, st.look.motion), screen, open: false, show: Spring::new(0.0, 7.0, 0.95), edit: Edit::default(), half: 0, blink: Instant::now(), half_drawn: 0, look: Look::Everything, icons: false, ask, asked: 0, waiting: false, then: None, rows: vec![], files: vec![], total: 0, sel: 0, scroll: Spring::new(0.0, 3.4, 0.98), rail: Rail::default(), hover: None, held: None, said: "", lines: Default::default(), dirty: false };
+        let f = Self { glass, veil, made: (st.theme.dark, st.look.motion), screen, open: false, show: Spring::new(0.0, 7.0, 0.95), edit: Edit::default(), typing: Typing::default(), look: Look::Everything, icons: false, ask, asked: 0, waiting: false, then: None, rows: vec![], files: vec![], total: 0, sel: 0, scroll: Spring::new(0.0, 3.4, 0.98), rail: Rail::default(), hover: None, held: None, said: "", lines: Default::default(), dirty: false };
         super::solid(f.glass.hwnd, f.glass.scale, Some(&[f.panel()]));
         Ok(f)
     }
     fn spot(s: &Screen) -> ((i32, i32), (f32, f32)) {
         let k = s.scale;
-        let (sw, sh) = ((s.all.right - s.all.left) as f32 / k, (s.all.bottom - s.all.top) as f32 / k);
+        let (sw, sh) = s.size();
         let (w, h) = ((sw * 0.9).min(990.0).round(), (sh * 0.82).min(616.0).round());
         let (x, y) = ((sw - w) / 2.0 - M, (sh / 2.0 - 20.0 - h / 2.0).max(8.0) - M);
         ((s.all.left + (x * k).round() as i32, s.all.top + (y * k).round() as i32), (w + 2.0 * M, h + 2.0 * M))
@@ -178,7 +180,7 @@ impl Find {
         self.fill(st);
         // the longer answer to the same question leaves the selection where it was
         if more { self.sel = sel.min(self.rows.len().saturating_sub(1)); self.scroll_to(y, true) }
-        self.then.take().and_then(|s| self.run(s, st))
+        self.then.take().and_then(|s| self.run(s))
     }
     fn fill(&mut self, st: &State) {
         let q = self.edit.text();
@@ -186,10 +188,11 @@ impl Find {
         let mut v = vec![];
         let apps = |n: usize| if q.is_empty() { let mut a: Vec<usize> = (0..st.apps.len()).collect(); a.sort_by_cached_key(|i| st.apps[*i].name.to_lowercase()); a } else { st.search(q, n) };
         let sets = |n: usize| if q.is_empty() { (0..SETTINGS.len()).collect() } else { search::find(&SETTINGS, |s| s.0, q, n) };
+        let app = |i: usize| Item::App(st.apps[i].id.clone());
         match self.look {
-            Look::Apps => v.extend(apps(200).into_iter().map(Item::App)),
+            Look::Apps => v.extend(apps(200).into_iter().map(app)),
             Look::Settings => v.extend(sets(SETTINGS.len()).into_iter().map(Item::Setting)),
-            Look::Everything if !q.is_empty() => { v.extend(apps(5).into_iter().map(Item::App)); v.extend(sets(2).into_iter().map(Item::Setting)) }
+            Look::Everything if !q.is_empty() => { v.extend(apps(5).into_iter().map(app)); v.extend(sets(2).into_iter().map(Item::Setting)) }
             _ => {}
         }
         v.extend(self.files.iter().cloned().map(Item::File));
@@ -199,13 +202,22 @@ impl Find {
         self.lines.borrow_mut().clear();
         self.touch();
     }
+    /// After the list of apps was read again. What was selected stays so.
+    pub fn refresh(&mut self, st: &State) {
+        // an answer that is on its way fills the rows by itself
+        if !self.open || self.waiting { return }
+        let (was, y) = (self.rows.get(self.sel).cloned(), self.scroll.target);
+        self.fill(st);
+        self.sel = was.and_then(|w| self.rows.iter().position(|r| *r == w)).unwrap_or(0);
+        self.scroll_to(y, true);
+    }
     pub fn touch(&mut self) { if self.open { self.held = None; self.dirty = true } }
     fn scroll_to(&mut self, y: f32, now: bool) { let y = y.clamp(0.0, (self.long() - self.list().h).max(0.0)); if now { self.scroll.snap(y) } else { self.scroll.target = y } }
     fn go(&mut self, l: Look, st: &State) { if l != self.look { self.look = l; self.rows.clear(); self.files.clear(); self.total = 0; self.question(st) } }
 
     fn picture(&self, i: &Item, st: &State) -> Option<ID2D1Bitmap1> {
         match i {
-            Item::App(a) => { let a = st.apps.get(*a)?; st.images.get(&a.id, &a.path, 0) }
+            Item::App(a) => { let a = st.app(a)?; st.images.get(&a.id, &a.path, 0) }
             Item::Setting(_) => st.images.get(&st.app_named(&["Settings"])?.id, "", 0),
             Item::File(f) => { let (key, path) = icon_of(f); st.images.get(&key, &path, 0) }
         }
@@ -219,7 +231,7 @@ impl Find {
     }
 
     pub fn draw(&mut self, st: &State, dt: f32) -> Result<bool> {
-        self.half_drawn = self.blink.elapsed().as_millis() / 530;
+        self.typing.drawn();
         if !st.look.motion { let x = self.show.target; self.show.snap(x); let y = self.scroll.target; self.scroll.snap(y) }
         let moving = self.show.step(dt) | self.scroll.step(dt);
         let k = self.show.pos.clamp(0.0, 1.0);
@@ -264,7 +276,7 @@ impl Find {
             if q.is_empty() { d.text("Search this PC", f, 22.0, false, t.dim, Align::Left) }
             if self.edit.all && !q.is_empty() { d.fill(Rect::new(f.x - push, f.y + 15.0, d.g.measure(&q, 22.0, false), 32.0), 4.0, t.accent.fade(0.45)) }
             d.text(&q, Rect::new(f.x - push, f.y, 8000.0, f.h), 22.0, false, t.ink, Align::Left);
-            if self.open && self.blink.elapsed().as_millis() % 1060 < 530 { d.fill(Rect::new(f.x + cx - push, f.y + 18.0, 2.0, 26.0), 1.0, t.accent) }
+            if self.open && self.typing.lit() { d.fill(Rect::new(f.x + cx - push, f.y + 18.0, 2.0, 26.0), 1.0, t.accent) }
         });
         let v = self.views();
         d.fill(Rect::new(v[0].x, v[0].y, 64.0, 26.0).grow(2.0), 8.0, t.sheet);
@@ -353,7 +365,7 @@ impl Find {
         let Some(x) = self.rows.get(self.sel) else { return };
         let r = Rect::new(p.x + (p.w - 88.0) / 2.0, p.y + 28.0, 88.0, 88.0);
         let large = match x {
-            Item::App(a) => st.apps.get(*a).and_then(|a| st.images.large(&a.id, false)),
+            Item::App(a) => st.images.large(a, false),
             Item::Setting(_) => st.app_named(&["Settings"]).and_then(|a| st.images.large(&a.id, false)),
             // a program's own icon may be a small one, a picture never comes in a frame
             Item::File(f) => st.images.large(&f.path, !f.dir && !f.away && !f.name.to_lowercase().ends_with(".exe")),
@@ -394,8 +406,8 @@ impl Find {
         }
     }
 
-    pub fn blinked(&self) -> bool { self.open && self.blink.elapsed().as_millis() / 530 != self.half_drawn }
-    pub fn next_blink(&self) -> u32 { 530 - (self.blink.elapsed().as_millis() % 530) as u32 }
+    pub fn blinked(&self) -> bool { self.open && self.typing.blinked() }
+    pub fn next_blink(&self) -> u32 { self.typing.next_blink() }
 
     fn at(&self, x: f32, y: f32) -> Option<Spot> {
         if self.close().has(x, y) { return Some(Spot::Close) }
@@ -434,10 +446,10 @@ impl Find {
                 self.touch();
                 None
             }
-            WM_LBUTTONDBLCLK => match self.at(x, y) { Some(Spot::Row(_)) => self.run(Spot::Open, st), None if self.field().has(x, y) => { self.edit.all = true; self.touch(); None } _ => None },
-            WM_LBUTTONUP => match self.at(x, y) { Some(s @ (Spot::Open | Spot::Reveal)) => self.run(s, st), Some(Spot::Close) => Some(Act::CloseMenu), _ => None },
+            WM_LBUTTONDBLCLK => match self.at(x, y) { Some(Spot::Row(_)) => self.run(Spot::Open), None if self.field().has(x, y) => { self.edit.all = true; self.touch(); None } _ => None },
+            WM_LBUTTONUP => match self.at(x, y) { Some(s @ (Spot::Open | Spot::Reveal)) => self.run(s), Some(Spot::Close) => Some(Act::CloseMenu), _ => None },
             WM_RBUTTONUP => match self.at(x, y) {
-                Some(Spot::Row(i)) => { self.sel = i; self.touch(); self.options((x, y), st) }
+                Some(Spot::Row(i)) => { self.sel = i; self.touch(); self.options((x, y)) }
                 None if self.field().has(x, y) => {
                     let mut v = vec![Entry::new("Paste", "\u{E77F}", Act::Field(Field::Paste))];
                     if !self.edit.is_empty() { v.extend([Entry::new("Copy", "\u{E8C8}", Act::Field(Field::Copy)), Entry::new("Select all", "\u{E8B3}", Act::Field(Field::All)), Entry::new("Clear", "\u{E894}", Act::Field(Field::Clear))]) }
@@ -448,10 +460,8 @@ impl Find {
             WM_MOUSEWHEEL => { let y = self.scroll.target - (e.w >> 16) as i16 as f32 / 120.0 * 108.0; self.scroll_to(y, false); self.hover = None; self.touch(); None }
             WM_CHAR => {
                 if e.w < 32 || e.w == 127 { return None }
-                let c = e.w as u16;
-                if (0xD800..0xDC00).contains(&c) { self.half = c; return None }
-                let both = [std::mem::take(&mut self.half), c];
-                self.edit.insert(&String::from_utf16_lossy(if both[0] != 0 { &both } else { &both[1..] }));
+                let s = self.typing.letter(e.w as u16)?;
+                self.edit.insert(&s);
                 self.typed(st);
                 None
             }
@@ -467,10 +477,10 @@ impl Find {
         ((r.left - s.left) as f32 / k + x, (r.top - s.top) as f32 / k + y)
     }
     /// What can be done with the selected thing.
-    fn options(&self, at: (f32, f32), st: &State) -> Option<Act> {
+    fn options(&self, at: (f32, f32)) -> Option<Act> {
         let v = match self.rows.get(self.sel)? {
-            Item::App(a) => return Some(Act::AppMenu(st.apps.get(*a)?.id.clone(), true)),
-            Item::Setting(_) => vec![Entry::new("Open", "\u{E8A7}", self.run(Spot::Open, st)?)],
+            Item::App(a) => return Some(Act::AppMenu(a.clone(), true)),
+            Item::Setting(_) => vec![Entry::new("Open", "\u{E8A7}", self.run(Spot::Open)?)],
             Item::File(f) => {
                 let to = |w: FileDo| Act::File(w, f.path.clone());
                 let drive = f.path.len() <= 3;
@@ -498,24 +508,14 @@ impl Find {
             Field::Clear => { self.edit.clear(); self.typed(st) }
         }
     }
-    fn typed(&mut self, st: &State) { self.said = ""; self.blink = Instant::now(); self.then = None; self.question(st); self.touch(); self.place_ime() }
+    fn typed(&mut self, st: &State) { self.said = ""; self.typing.now(); self.then = None; self.question(st); self.touch(); self.place_ime() }
     /// Puts the Chinese input window next to the caret.
-    fn place_ime(&self) {
-        let (f, k) = (self.field(), self.glass.scale);
-        unsafe {
-            let i = ImmGetContext(self.glass.hwnd);
-            if i.is_invalid() { return }
-            let c = COMPOSITIONFORM { dwStyle: CFS_POINT, ptCurrentPos: POINT { x: (f.x * k) as i32, y: ((f.y + 16.0) * k) as i32 }, ..Default::default() };
-            let _ = ImmSetCompositionWindow(i, &c);
-            let _ = ImmReleaseContext(self.glass.hwnd, i);
-        }
-    }
+    fn place_ime(&self) { let f = self.field(); super::place_ime(self.glass.hwnd, self.glass.scale, f.x, f.y + 16.0) }
 
     fn key(&mut self, k: VIRTUAL_KEY, st: &State) -> Option<Act> {
-        let down = |v: VIRTUAL_KEY| unsafe { GetKeyState(v.0 as i32) } < 0;
-        let (ctrl, shift) = (down(VK_CONTROL), down(VK_SHIFT));
+        let (ctrl, shift) = held();
         self.touch();
-        self.blink = Instant::now();
+        self.typing.now();
         let page = ((self.list().h / if self.icons { 108.0 } else { ROW }) as isize - 1).max(1);
         let n = self.columns() as isize;
         match k {
@@ -523,8 +523,8 @@ impl Find {
             VK_RETURN => {
                 let s = if ctrl { Spot::Reveal } else { Spot::Open };
                 if self.waiting { self.then = Some(s); return None }
-                if shift && ctrl && let Some(Item::App(a)) = self.rows.get(self.sel) { return Some(Act::OpenAdmin(st.apps.get(*a)?.id.clone())) }
-                return self.run(s, st);
+                if shift && ctrl && let Some(Item::App(a)) = self.rows.get(self.sel) { return Some(Act::OpenAdmin(a.clone())) }
+                return self.run(s);
             }
             VK_DOWN => self.step(n), VK_UP => self.step(-n),
             VK_NEXT => self.step(n * page), VK_PRIOR => self.step(-n * page),
@@ -542,13 +542,13 @@ impl Find {
             VK_C if ctrl && self.edit.all => self.edit(Field::Copy, st),
             VK_C if ctrl => if let Some(Item::File(f)) = self.rows.get(self.sel) { return Some(Act::File(FileDo::Copy, f.path.clone())) },
             // the menu key, or its shortcut
-            VK_APPS => return self.beside(st),
-            VK_F10 if shift => return self.beside(st),
+            VK_APPS => return self.beside(),
+            VK_F10 if shift => return self.beside(),
             _ => {}
         }
         None
     }
-    fn beside(&self, st: &State) -> Option<Act> { let r = self.place(self.sel); self.options((r.x + 40.0, r.y + r.h - self.scroll.pos), st) }
+    fn beside(&self) -> Option<Act> { let r = self.place(self.sel); self.options((r.x + 40.0, r.y + r.h - self.scroll.pos)) }
     fn step(&mut self, by: isize) {
         self.said = "";
         let n = self.rows.len() as isize;
@@ -566,11 +566,10 @@ impl Find {
         self.scroll_to(if top - 6.0 < y { top - 6.0 } else if top + r.h + 6.0 > y + l.h { top + r.h + 6.0 - l.h } else { y }, now);
     }
 
-    fn run(&self, s: Spot, st: &State) -> Option<Act> {
+    fn run(&self, s: Spot) -> Option<Act> {
         Some(match (self.rows.get(self.sel)?, s) {
-            (Item::App(a), _) => Act::Open(st.apps.get(*a)?.id.clone()),
-            (Item::Setting(0), _) => Act::Custom,
-            (Item::Setting(i), _) => Act::Open(format!("ms-settings:{}", SETTINGS[*i].1)),
+            (Item::App(a), _) => Act::Open(a.clone()),
+            (Item::Setting(i), _) => setting(*i),
             (Item::File(f), Spot::Reveal) => Act::Reveal(f.path.clone()),
             (Item::File(f), _) => Act::Open(f.path.clone()),
         })
@@ -586,7 +585,7 @@ fn cells(r: Rect) -> (Rect, Rect, Rect) {
 }
 fn words_of(x: &Item, st: &State) -> (String, String, i64) {
     match x {
-        Item::App(a) => (st.apps.get(*a).map(|a| a.name.clone()).unwrap_or_default(), "App".into(), 0),
+        Item::App(a) => (st.app(a).map(|a| a.name.clone()).unwrap_or_default(), "App".into(), 0),
         Item::Setting(i) => (SETTINGS[*i].0.into(), "Settings".into(), 0),
         Item::File(f) => (f.name.clone(), f.place.clone(), f.time),
     }

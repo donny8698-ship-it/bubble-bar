@@ -4,27 +4,27 @@ use super::util::*;
 use windows::{Win32::{Foundation::*, Graphics::Dwm::*, UI::WindowsAndMessaging::*}, core::*};
 
 /// Explorer's own taskbars, main screen first. Never our tray window, which shares the class name.
-pub fn bars() -> Vec<HWND> {
-    let mut v = vec![];
-    for class in [w!("Shell_TrayWnd"), w!("Shell_SecondaryTrayWnd")] {
-        let mut last = None;
-        while let Ok(h) = unsafe { FindWindowExW(None, last, class, None) } {
-            if h.is_invalid() || v.len() > 32 { break }
-            last = Some(h);
-            if exe_of(pid_of(h)).is_some_and(|e| e.to_lowercase().ends_with("\\explorer.exe")) { v.push(h) }
-        }
+pub fn bars() -> Vec<HWND> { let mut v = named(w!("Shell_TrayWnd")); v.extend(named(w!("Shell_SecondaryTrayWnd"))); v }
+/// The one with the icons near the clock.
+pub fn main() -> Option<HWND> { named(w!("Shell_TrayWnd")).first().copied() }
+fn named(class: PCWSTR) -> Vec<HWND> {
+    let (mut v, mut last) = (vec![], None);
+    while let Ok(h) = unsafe { FindWindowExW(None, last, class, None) } {
+        if h.is_invalid() || v.len() > 32 { break }
+        last = Some(h);
+        if exe_of(pid_of(h)).is_some_and(|e| e.to_lowercase().ends_with("\\explorer.exe")) { v.push(h) }
     }
     v
 }
 
-pub fn hide() -> usize {
-    let b = bars();
-    for h in &b { unsafe {
-        let ex = GetWindowLongPtrW(*h, GWL_EXSTYLE);
-        SetWindowLongPtrW(*h, GWL_EXSTYLE, ex | WS_EX_LAYERED.0 as isize);
-        let _ = SetLayeredWindowAttributes(*h, COLORREF(0), 0, LWA_ALPHA);
+/// An invisible taskbar must not get the keyboard when the window in front closes: Explorer would label its Start button.
+const AWAY: isize = (WS_EX_LAYERED.0 | WS_EX_NOACTIVATE.0) as isize;
+pub fn hide() {
+    for h in bars() { unsafe {
+        let ex = GetWindowLongPtrW(h, GWL_EXSTYLE);
+        SetWindowLongPtrW(h, GWL_EXSTYLE, ex | AWAY);
+        let _ = SetLayeredWindowAttributes(h, COLORREF(0), 0, LWA_ALPHA);
     } }
-    b.len()
 }
 
 /// Where Windows shows a new notification. The window is always there, out of sight while empty.
@@ -34,8 +34,8 @@ pub fn popup_up() -> bool {
     let mut c = 0u32;
     popup().is_some_and(|h| unsafe { IsWindowVisible(h).as_bool() && DwmGetWindowAttribute(h, DWMWA_CLOAKED, (&raw mut c).cast(), 4).is_ok() } && c == 0)
 }
-/// Invisible, and clicks go through it.
-const UNSEEN: isize = (WS_EX_LAYERED.0 | WS_EX_TRANSPARENT.0) as isize;
+/// Invisible, clicks go through it, and it does not get the keyboard when the window in front closes.
+const UNSEEN: isize = (WS_EX_LAYERED.0 | WS_EX_TRANSPARENT.0 | WS_EX_NOACTIVATE.0) as isize;
 pub fn hide_popup() {
     let Some(h) = popup() else { return };
     unsafe {
@@ -56,21 +56,19 @@ pub fn show_popup() {
 }
 
 /// Puts back the taskbars and the notification pop-up. Safe to call at any time, any number of times.
-pub fn restore() -> usize {
+pub fn restore() {
     show_popup();
-    let b = bars();
-    for h in &b { unsafe {
-        let ex = GetWindowLongPtrW(*h, GWL_EXSTYLE);
+    for h in bars() { unsafe {
+        let ex = GetWindowLongPtrW(h, GWL_EXSTYLE);
         if ex & WS_EX_LAYERED.0 as isize != 0 {
-            let _ = SetLayeredWindowAttributes(*h, COLORREF(0), 255, LWA_ALPHA);
-            SetWindowLongPtrW(*h, GWL_EXSTYLE, ex & !(WS_EX_LAYERED.0 as isize));
+            let _ = SetLayeredWindowAttributes(h, COLORREF(0), 255, LWA_ALPHA);
+            SetWindowLongPtrW(h, GWL_EXSTYLE, ex & !AWAY);
         }
-        let _ = ShowWindowAsync(*h, SW_SHOWNA);
+        let _ = ShowWindowAsync(h, SW_SHOWNA);
     } }
-    b.len()
 }
 
-/// True when every one of Explorer's taskbars is invisible.
+/// True when every one of Explorer's taskbars is invisible, also when there is none.
 pub fn all_hidden() -> bool {
     bars().iter().all(|h| unsafe {
         let (mut a, mut f) = (255u8, LAYERED_WINDOW_ATTRIBUTES_FLAGS(0));

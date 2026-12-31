@@ -34,7 +34,6 @@ pub enum Shown { Fresh(f32), Stale(f32), Unknown }
 
 pub const STALE_AFTER: i64 = 30 * 60;
 pub const SHORT_LEN: i64 = 5 * 3600;
-pub const WEEK_LEN: i64 = 7 * 86400;
 
 pub fn shown(limit: Option<Limit>, read_at: i64, now: i64) -> Shown {
     match limit {
@@ -46,12 +45,6 @@ pub fn shown(limit: Option<Limit>, read_at: i64, now: i64) -> Shown {
         Some(l) if now - read_at > STALE_AFTER => Shown::Stale(l.used),
         Some(l) => Shown::Fresh(l.used),
     }
-}
-
-/// Share of the period already gone, 0 to 100.
-pub fn passed(limit: Limit, len: i64, now: i64) -> Option<f32> {
-    let left = limit.resets_at? - now;
-    (0..=len).contains(&left).then(|| (len - left) as f32 * 100.0 / len as f32)
 }
 
 fn percent(v: Option<&Value>) -> Option<f32> {
@@ -134,6 +127,25 @@ pub fn save(r: &Reading) -> String {
     let one = |l: Option<Limit>| l.map(|l| json!({"used": l.used, "resets_at": l.resets_at}));
     json!({"v": 1, "read_at": r.read_at, "short": one(r.short), "week": one(r.week), "month": r.month}).to_string()
 }
+/// How long, in seconds, a reading outweighs what a status line says.
+const SETTLED: i64 = 600;
+/// What Claude Code's status line adds to the reading there is; none when that is nothing. An open window goes on
+/// repeating the figures of its last answer without saying how old they are, so beside a recent reading only what
+/// has moved on counts: a higher figure in the same period, or a later period.
+pub fn newer(old: Option<Reading>, new: Reading) -> Option<Reading> {
+    let Some(old) = old.filter(|o| (0..=SETTLED).contains(&(new.read_at - o.read_at))) else { return Some(new) };
+    let later = |old: Option<Limit>, n: Option<Limit>| {
+        let Some(n) = n.filter(|n| n.resets_at.is_none_or(|r| r > new.read_at)) else { return old };
+        let Some(o) = old else { return Some(n) };
+        match (o.resets_at, n.resets_at) {
+            // the two sources can differ by a few seconds about the same moment
+            (Some(a), Some(b)) if (a - b).abs() > SETTLED => Some(if b > a { n } else { o }),
+            _ => Some(Limit { used: o.used.max(n.used), resets_at: o.resets_at.or(n.resets_at) }),
+        }
+    };
+    let r = Reading { short: later(old.short, new.short), week: later(old.week, new.week), ..new };
+    ((r.short, r.week) != (old.short, old.week)).then_some(r)
+}
 pub fn load(text: &str) -> Option<Reading> {
     let v: Value = serde_json::from_str(text).ok()?;
     if v.get("v")?.as_i64()? != 1 { return None }
@@ -183,6 +195,21 @@ pub fn span(secs: i64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn an_idle_window_cannot_bring_old_figures_back() {
+        const N: i64 = 1_790_000_000;
+        let l = |used: f32, reset: i64| Some(Limit { used, resets_at: Some(N + reset) });
+        let r = |at: i64, short, week| Reading { read_at: N + at, short, week, month: false };
+        let now = r(0, l(60.0, 7200), l(20.0, 90000));
+        assert_eq!(newer(Some(now), r(60, l(20.0, 7201), l(18.0, 90000))), None, "lower, in the same period");
+        assert_eq!(newer(Some(now), r(60, l(60.0, 7200), l(20.0, 90000))), None, "the same again is not a new reading");
+        assert_eq!(newer(Some(now), r(60, l(95.0, 30), l(95.0, -400000))), None, "periods that are over");
+        assert_eq!(newer(Some(now), r(60, l(64.0, 7200), l(18.0, 90000))), Some(r(60, l(64.0, 7200), l(20.0, 90000))), "one has moved on");
+        assert_eq!(newer(Some(now), r(60, l(2.0, 7200 + SHORT_LEN), None)), Some(r(60, l(2.0, 7200 + SHORT_LEN), l(20.0, 90000))), "a new period starts low");
+        assert_eq!(newer(Some(r(0, Some(Limit { used: 0.0, resets_at: None }), None)), r(9, l(3.0, 7200), None)), Some(r(9, l(3.0, 7200), None)), "the first use of a period");
+        // without a recent reading the status line is all there is
+        for old in [None, Some(r(-SETTLED - 1, l(60.0, 7200), None)), Some(r(500, l(60.0, 7200), None))] { assert_eq!(newer(old, r(0, l(20.0, 7200), None)), Some(r(0, l(20.0, 7200), None))) }
+    }
     const T: i64 = 1_797_600_000;
     #[test]
     fn claude_fields() {
@@ -258,7 +285,6 @@ mod tests {
         assert_eq!(unix("1970-01-01T00:00:00Z"), Some(0));
         assert_eq!(unix("2024-02-29T12:00:00+08:00"), Some(1709179200));
         for bad in ["", "2026", "2026-13-01T00:00:00Z", "2026-12-19 02:06", "2026-12-19T02:06:43 GMT", "２026-12-19T02:06:43Z"] { assert_eq!(unix(bad), None, "{bad}") }
-        assert_eq!(passed(Limit { used: 0.0, resets_at: Some(T + SHORT_LEN / 4) }, SHORT_LEN, T), Some(75.0));
         assert_eq!([span(9660), span(115200), span(5), span(-5), span(86400), span(172800 + 3600)], ["2 h 41 min", "1 day 8 h", "under a minute", "under a minute", "1 day", "2 days 1 h"]);
     }
 }

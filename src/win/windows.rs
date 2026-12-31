@@ -29,22 +29,34 @@ fn on_taskbar(h: HWND) -> bool {
             if GetWindow(h, GW_OWNER).is_ok_and(|o| !o.is_invalid()) { return false }
         }
         // windows on other virtual desktops and suspended Store apps are "cloaked"
-        let mut c = 0u32;
-        let _ = DwmGetWindowAttribute(h, DWMWA_CLOAKED, (&raw mut c).cast(), 4);
-        c == 0 && !matches!(class_of(h).as_str(), "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd" | "Windows.UI.Core.CoreWindow")
+        !cloaked(h) && !matches!(class_of(h).as_str(), "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd" | "Windows.UI.Core.CoreWindow")
     }
 }
 
-fn describe(h: HWND) -> Option<Win> {
+/// The window whose button stands for this one: itself, or else the nearest of its owners that has a button.
+pub fn with_button(h: HWND) -> HWND {
+    unsafe {
+        let mut at = GetAncestor(h, GA_ROOT);
+        while !on_taskbar(at) || title(at).is_none() {
+            match GetWindow(at, GW_OWNER) { Ok(o) if !o.is_invalid() => at = o, _ => return GetAncestor(h, GA_ROOTOWNER) }
+        }
+        at
+    }
+}
+
+fn title(h: HWND) -> Option<String> {
     let mut b = [0u16; 512];
     // InternalGetWindowText never waits for the window, so a hung program cannot stall us
     let n = unsafe { InternalGetWindowText(h, &mut b) };
-    if n <= 0 { return None }
+    (n > 0).then(|| String::from_utf16_lossy(&b[..n as usize]))
+}
+fn describe(h: HWND) -> Option<Win> {
+    let title = title(h)?;
     let pid = pid_of(h);
     let exe = exe_of(pid).unwrap_or_default();
     let app = window_id(h).or_else(|| process_id(pid)).unwrap_or_else(|| exe.clone());
     if app.is_empty() { return None }
-    Some(Win { hwnd: h.0 as isize, title: String::from_utf16_lossy(&b[..n as usize]), app, exe, min: unsafe { IsIconic(h).as_bool() } })
+    Some(Win { hwnd: h.0 as isize, title, app, exe, min: unsafe { IsIconic(h).as_bool() } })
 }
 
 fn window_id(h: HWND) -> Option<String> {

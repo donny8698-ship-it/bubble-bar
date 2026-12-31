@@ -33,8 +33,15 @@ pub fn blocks(d: &Pen, t: &Theme, r: Rect, n: usize, gap: f32, v: Option<f32>, c
 }
 
 /// A limit as shown: the figure, and dimmer when the reading is old.
-pub fn figure(l: Option<Limit>, read_at: i64) -> (Option<f32>, f32) {
+fn figure(l: Option<Limit>, read_at: i64) -> (Option<f32>, f32) {
     match shown(l, read_at, now()) { Shown::Fresh(v) => (Some(v), 1.0), Shown::Stale(v) => (Some(v), 0.5), Shown::Unknown => (None, 1.0) }
+}
+/// One of the two limits of the plan shown, with its figure and how strongly that is drawn.
+pub struct Level { pub name: &'static str, limit: Option<Limit>, pub v: Option<f32>, pub fade: f32 }
+impl Level { fn resets(&self) -> Option<i64> { self.limit?.resets_at.filter(|_| self.v.is_some()) } }
+pub fn limits(st: &State) -> [Level; 2] {
+    let r = st.tide[st.provider() as usize];
+    pair(r).map(|(name, limit)| { let (v, fade) = figure(limit, r.map_or(0, |r| r.read_at)); Level { name, limit, v, fade } })
 }
 pub fn percent(v: Option<f32>) -> String { v.map_or("–".into(), |v| format!("{v:.0}%")) }
 
@@ -59,12 +66,9 @@ pub fn small(d: &Pen, st: &State, r: Rect, pc: bool, tide: bool) {
         x += CELL;
     }
     if tide {
-        let p = st.provider();
-        let read = st.tide[p as usize];
-        let at = read.map_or(0, |r| r.read_at);
-        let (a, b) = { let [a, b] = pair(read); (figure(a.1, at), figure(b.1, at)) };
-        circles(d, t, x, y, &[(15.8, a.0, c[3], a.1), (12.2, b.0, c[4], b.1)]);
-        provider_icon(d, st, p, Rect::new(x - 8.0, y - 8.0, 16.0, 16.0));
+        let [a, b] = limits(st);
+        circles(d, t, x, y, &[(15.8, a.v, c[3], a.fade), (12.2, b.v, c[4], b.fade)]);
+        provider_icon(d, st, st.provider(), Rect::new(x - 8.0, y - 8.0, 16.0, 16.0));
     }
 }
 
@@ -122,16 +126,13 @@ pub fn large(d: &Pen, st: &State, r: Rect, needles: (f32, f32), hover: Option<&A
     let two = rings(st.prefs.choice(Choice::Rings));
     let c = two.map(|c| c[!t.dark as usize]);
     let p = st.provider();
-    let read = st.tide[p as usize];
-    let at = read.map_or(0, |r| r.read_at);
-    let [(first, short), (second, week)] = pair(read);
-    let ((s, sf), (w, wf)) = (figure(short, at), figure(week, at));
+    let given = st.tide[p as usize].is_some();
+    let [first, second] = limits(st);
     let time = now();
-    let resets = |l: Option<Limit>, v: Option<f32>| l.and_then(|l| l.resets_at).filter(|_| v.is_some());
     let y = r.y + 18.0 + 108.0;
     let sub = if st.cpu.1 > 0 { format!("{}, {} cores", st.cpu.0, st.cpu.1) } else { st.cpu.0.clone() };
     dial(d, t, r.x + 20.0 + 114.0, y, Some(st.load.cpu), needles.0, (c[0], c[5]), 1.0, "Processor", &sub);
-    dial(d, t, r.x + r.w - 20.0 - 114.0, y, s, needles.1, (c[3], c[6]), sf, &format!("{first} limit"), &resets(short, s).map_or(if read.is_some() { "no current reading" } else { "no reading yet" }.into(), |a| format!("resets {}", when(a, time))));
+    dial(d, t, r.x + r.w - 20.0 - 114.0, y, first.v, needles.1, (c[3], c[6]), first.fade, &format!("{} limit", first.name), &first.resets().map_or(if given { "no current reading" } else { "no reading yet" }.into(), |a| format!("resets {}", when(a, time))));
 
     // between the dials: whose limits, then the levels
     let mid = Rect::new(r.x + 252.0, r.y + 27.0, r.w - 504.0, 190.0);
@@ -146,12 +147,12 @@ pub fn large(d: &Pen, st: &State, r: Rect, needles: (f32, f32), hover: Option<&A
     }
     let l = &st.load;
     let short_when = |a: i64| if a - time < 86400 { when(a, time) } else { when(a, time).split(' ').next().unwrap_or("").to_string() };
-    let second_note = if read.is_some() && week.is_none() && first == "Monthly" { "none given".into() } else { resets(week, w).map_or(String::new(), short_when) };
-    let second = format!("{second} limit");
+    let second_note = if given && second.limit.is_none() && first.name == "Monthly" { "none given".into() } else { second.resets().map_or(String::new(), short_when) };
+    let name = format!("{} limit", second.name);
     for (i, (name, v, k, f, note)) in [
         ("Memory", Some(l.mem()), 1, 1.0, format!("{} used", gb(l.mem_used))),
         ("Drive C:", Some(l.disk()), 2, 1.0, format!("{} free", gb(l.disk_free))),
-        (second.as_str(), w, 3, wf, second_note),
+        (name.as_str(), second.v, 3, second.fade, second_note),
     ].into_iter().enumerate() {
         fuel(d, t, Rect::new(mid.x + 2.0, mid.y + 45.0 + i as f32 * 48.0, mid.w - 4.0, 30.0), name, v, level_color(two[k], v.unwrap_or(0.0), t).fade(f), &note);
     }

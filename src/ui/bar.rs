@@ -1,8 +1,8 @@
 //! The pills along the bottom of one screen.
 use super::{state::*, *};
 use crate::{
-    core::{anim::{Spring, track}, layout::{self, Part, Widths}, prefs::{Choice, Level, Switch}, tide::{Shown, shown}},
-    win::{glass::*, shell::Panel, status::*, tray::{Click, Key}, util::now},
+    core::{anim::{Spring, track}, layout::{self, Part, Widths}, prefs::{Choice, Level, Switch}},
+    win::{glass::*, shell::Panel, status::*, tray::{Click, Key}},
 };
 use std::time::Instant;
 
@@ -58,7 +58,7 @@ impl Bar {
         Ok(Self { glass, screen, hits: vec![], hover: None, press: None, size: HashMap::new(), hop: None, slide: HashMap::new(), bead: (Spring::new(0.0, 3.6, 0.62), Spring::new(0.0, 4.0, 0.95)), focus: None, open: None, dirty: true, away: false, pitch: layout::PITCH })
     }
     fn spot(s: &Screen, lift: f32) -> ((i32, i32), (f32, f32)) {
-        ((s.all.left, s.all.bottom - ((FOOT + lift) * s.scale).round() as i32), ((s.all.right - s.all.left) as f32 / s.scale, FOOT))
+        ((s.all.left, s.all.bottom - ((FOOT + lift) * s.scale).round() as i32), (s.size().0, FOOT))
     }
     pub fn id(&self) -> isize { self.glass.hwnd.0 as isize }
 
@@ -211,7 +211,7 @@ impl Bar {
                         if l.date { d.text(&st.clock.1, Rect::new(r.x + 8.0, r.y, date, r.h), 13.0, false, dim, Align::Left) }
                     }
                 }
-                if focus == Some(n) { let r = r.grow(-1.5); d.line(r, rad, 2.0, &d.gradient((r.x, 0.0), (r.x + r.w, 0.0), &[(0.0, t.accent), (1.0, t.accent)])) }
+                if focus == Some(n) { let r = r.grow(-1.5); d.edge(r, rad, 2.0, t.accent) }
             }
         })?;
         self.dirty = false;
@@ -251,8 +251,7 @@ impl Bar {
                 let p = self.press.take()?;
                 self.dirty = true;
                 unsafe { let _ = ReleaseCapture(); }
-                let shift = unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0;
-                let ctrl = unsafe { GetKeyState(VK_CONTROL.0 as i32) } < 0;
+                let (ctrl, shift) = held();
                 (!p.moved && self.hit(x, y) == Some(&p.hit)).then(|| self.click(&p.hit, if shift && ctrl { How::Admin } else if shift { How::New } else { How::Click })).flatten()
             }
             WM_CAPTURECHANGED => { if self.press.take().is_some() { self.dirty = true } None }
@@ -298,7 +297,6 @@ impl Bar {
     }
     /// The words shown when the pointer rests on a button, and read by screen readers.
     pub fn words(&self, h: &Hit, st: &State) -> String {
-        let pct = |n: &str, l: Option<crate::core::tide::Limit>, at: i64| match shown(l, at, now()) { Shown::Fresh(v) | Shown::Stale(v) => format!("{n} {v:.0}%"), Shown::Unknown => format!("{n} –") };
         match h {
             Hit::Start => "Start".into(),
             Hit::Search => "Search".into(),
@@ -306,11 +304,8 @@ impl Bar {
             Hit::App(id) => st.group(id).map(|g| match g.wins.as_slice() { [] => g.name.clone(), [w] => w.title.clone(), w => format!("{}, {} windows", g.name, w.len()) }).unwrap_or_default(),
             Hit::More => "More apps".into(),
             Hit::Dash => {
-                let p = st.provider();
-                let r = st.tide[p as usize];
-                let at = r.map_or(0, |r| r.read_at);
-                let [a, b] = crate::core::tide::pair(r);
-                format!("CPU {:.0}%   RAM {:.0}%   C: {:.0}%\n{}   {}   {}", st.load.cpu, st.load.mem(), st.load.disk(), p.name(), pct(a.0, a.1, at), pct(b.0, b.1, at))
+                let [a, b] = gauges::limits(st).map(|l| format!("{} {}", l.name, gauges::percent(l.v)));
+                format!("CPU {:.0}%   RAM {:.0}%   C: {:.0}%\n{}   {a}   {b}", st.load.cpu, st.load.mem(), st.load.disk(), st.provider().name())
             }
             Hit::Weather => st.shell.weather.clone().filter(|w| !w.is_empty()).unwrap_or_else(|| "Widgets".into()),
             Hit::Hidden => "Hidden icons".into(),
@@ -335,7 +330,7 @@ fn drop_of_light(d: &Pen, t: &Theme, r: Rect, round: f32, a: f32) {
     let top = if t.dark { 0.26 } else { 0.9 };
     d.fill_with(r.grow(-1.0), round - 1.0, &d.gradient((0.0, r.y), (0.0, r.y + r.h), &[(0.0, w(top)), (0.5, w(0.0)), (0.82, w(0.0)), (1.0, w(top * 0.6))]));
     let rim = if t.dark { w(0.24) } else { Color(10, 20, 35, 0.13 * a) };
-    d.line(r.grow(-0.5), round, 1.0, &d.gradient((r.x, r.y), (r.x, r.y + 1.0), &[(0.0, rim), (1.0, rim)]));
+    d.edge(r.grow(-0.5), round, 1.0, rim);
 }
 
 /// Our own icons for the launch buttons, 24 units square.

@@ -2,7 +2,7 @@
 use super::{rail::{self, Pull, Rail}, state::*, *};
 use crate::{core::{anim::Spring, edit::Edit, search, tree::{Node, letter}}, win::{glass::*, status::*}};
 use std::{collections::HashSet, time::Instant};
-use windows::Win32::{System::{DataExchange::*, Memory::*}, UI::Input::Ime::*};
+use windows::Win32::{System::{DataExchange::*, Memory::*}};
 
 #[derive(Clone, Debug, PartialEq)]
 enum Kind { App(usize), Folder { path: String, name: String, open: bool }, Setting(usize), Files, Line, Head(&'static str), Note(String) }
@@ -15,10 +15,10 @@ enum View { Home, All, Hits }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Spot { Row(usize), Toggle, Side(usize), Power, More }
 
-/// `(name, icon or app, what it opens)`; an empty name is a dividing line.
-const SIDE: [(&str, &str, &str); 12] = [
-    ("", "shell:Profile", "shell:Profile"), ("Documents", "shell:Personal", "shell:Personal"), ("Downloads", "shell:Downloads", "shell:Downloads"), ("Pictures", "shell:My Pictures", "shell:My Pictures"), ("Music", "shell:My Music", "shell:My Music"), ("-", "", ""),
-    ("This PC", "shell:MyComputerFolder", "shell:MyComputerFolder"), ("-", "", ""), ("Control Panel", "shell:ControlPanelFolder", "shell:ControlPanelFolder"), ("Settings", "", "ms-settings:"), ("Run…", "", "run"), ("-", "", ""),
+/// Name, and what it opens; "-" is a dividing line. The first has the name of the user.
+const SIDE: [(&str, &str); 11] = [
+    ("", "shell:Profile"), ("Documents", "shell:Personal"), ("Downloads", "shell:Downloads"), ("Pictures", "shell:My Pictures"), ("Music", "shell:My Music"), ("-", ""),
+    ("This PC", "shell:MyComputerFolder"), ("-", ""), ("Control Panel", "shell:ControlPanelFolder"), ("Settings", "ms-settings:"), ("Run…", "run"),
 ];
 /// Our own settings page, among Windows' own.
 const OWN: &str = "bubble-bar";
@@ -51,29 +51,24 @@ pub struct Start {
     rail: Rail,
     unfolded: HashSet<String>,
     edit: Edit,
-    /// The first half of a character that arrives in two.
-    half: u16,
-    blink: Instant,
-    /// Which half of its blinking the caret was last drawn in.
-    half_drawn: u128,
+    typing: Typing,
     hover: Option<Spot>,
     pick: Option<Spot>,
     held: Option<Spot>,
     pub dirty: bool,
-    pub shown_at: Instant,
 }
 
 impl Start {
     pub fn new(st: &State, screen: Screen, lift: f32) -> Result<Self> {
         let (at, size, h) = Self::spot(&screen, 12.0, lift);
         let glass = Glass::new(&st.g, POP, w!("Start"), at, size, screen.scale, WINDOW_EX_STYLE(0))?;
-        let s = Self { glass, screen, lift, h, open: false, show: Spring::new(0.0, 7.5, 0.95), view: View::Home, slide: (Instant::now(), 0.0), rows: vec![], long: 0.0, scroll: Spring::new(0.0, 3.4, 0.98), rail: Rail::default(), unfolded: HashSet::new(), edit: Edit::default(), half: 0, blink: Instant::now(), half_drawn: 0, hover: None, pick: None, held: None, dirty: true, shown_at: Instant::now() };
+        let s = Self { glass, screen, lift, h, open: false, show: Spring::new(0.0, 7.5, 0.95), view: View::Home, slide: (Instant::now(), 0.0), rows: vec![], long: 0.0, scroll: Spring::new(0.0, 3.4, 0.98), rail: Rail::default(), unfolded: HashSet::new(), edit: Edit::default(), typing: Typing::default(), hover: None, pick: None, held: None, dirty: true };
         s.outline();
         Ok(s)
     }
     fn spot(s: &Screen, left: f32, lift: f32) -> ((i32, i32), (f32, f32), f32) {
         let k = s.scale;
-        let (sw, sh) = ((s.all.right - s.all.left) as f32 / k, (s.all.bottom - s.all.top) as f32 / k);
+        let (sw, sh) = s.size();
         let h = 664.0_f32.min(sh - FOOT - lift - 54.0);
         let left = left.clamp(12.0, (sw - W - 12.0).max(12.0));
         let size = (W + 2.0 * M, M + FACE + h + GAP);
@@ -93,7 +88,7 @@ impl Start {
     fn side(&self) -> Vec<(usize, Rect)> {
         let p = self.panel();
         let mut y = p.y + 8.0 + 44.0;
-        SIDE.iter().enumerate().take(11).map(|(i, s)| { let h = if s.0 == "-" { 13.0 } else { 35.0 }; let r = Rect::new(p.x + 8.0 + SHEET + 12.0, y, 190.0, h); y += h; (i, r) }).collect()
+        SIDE.iter().enumerate().map(|(i, s)| { let h = if s.0 == "-" { 13.0 } else { 35.0 }; let r = Rect::new(p.x + 8.0 + SHEET + 12.0, y, 190.0, h); y += h; (i, r) }).collect()
     }
     /// Where the power options open from: middle and bottom edge, in our units from the screen's top left.
     pub fn power_place(&self) -> (f32, f32) {
@@ -110,7 +105,6 @@ impl Start {
         self.glass.place(at, size, screen.scale)?;
         self.outline();
         self.open = true;
-        self.shown_at = Instant::now();
         self.edit.clear();
         (self.hover, self.pick, self.held) = (None, None, None);
         self.unfolded.clear();
@@ -141,7 +135,11 @@ impl Start {
         self.fill(st);
         for r in &self.rows { if let Kind::App(a) = r.kind && let Some(a) = st.apps.get(a) { let _ = st.images.get(&a.id, &a.path, 0); } }
     }
-    pub fn refresh(&mut self, st: &State) { if self.open { let y = self.scroll.target; self.fill(st); self.scroll_to(y, true); self.dirty = true } }
+    /// After the list of apps was read again. When it has other apps, a button held down may now be on another row.
+    pub fn refresh(&mut self, st: &State, other: bool) {
+        if other { self.held = None }
+        if self.open { let y = self.scroll.target; self.fill(st); self.scroll_to(y, true); self.dirty = true }
+    }
 
     /// Works out the rows for the current view.
     fn fill(&mut self, st: &State) {
@@ -209,7 +207,7 @@ impl Start {
 
     pub fn draw(&mut self, st: &State, dt: f32) -> Result<bool> {
         let t = &st.theme;
-        self.half_drawn = self.blink.elapsed().as_millis() / 530;
+        self.typing.drawn();
         if !st.look.motion { let x = self.show.target; self.show.snap(x); let y = self.scroll.target; self.scroll.snap(y) }
         let mut moving = self.show.step(dt) | self.scroll.step(dt);
         let k = self.show.pos.clamp(0.0, 1.0);
@@ -226,7 +224,7 @@ impl Start {
         let s = if st.look.motion { (self.slide.0.elapsed().as_secs_f32() / 0.13).min(1.0) } else { 1.0 };
         moving |= s < 1.0 && self.slide.1 != 0.0;
         let ease = 1.0 - (1.0 - s).powi(3);
-        let caret_on = self.open && self.blink.elapsed().as_millis() % 1060 < 530;
+        let caret_on = self.open && self.typing.lit();
         let (list, toggle, field, power, side, sheet, scroll) = (self.list(), self.toggle(), self.field(), self.power(), self.side(), self.sheet(), self.scroll.pos.round());
         let lit = |x: Spot| self.hover == Some(x) || self.pick == Some(x);
         let q = self.edit.text();
@@ -289,7 +287,7 @@ impl Start {
                 }
                 // search box
                 d.fill(field, 14.0, if t.dark { Color(0, 0, 0, 0.28) } else { Color(255, 255, 255, 0.55) });
-                let edge = |r: Rect, c: Color| d.line(r.grow(-0.5), 13.5, 1.0, &d.gradient((r.x, 0.0), (r.x + 1.0, 0.0), &[(0.0, c), (1.0, c)]));
+                let edge = |r: Rect, c: Color| d.edge(r.grow(-0.5), 13.5, 1.0, c);
                 edge(field, t.line);
                 d.fill(Rect::new(field.x + 14.0, field.y + field.h - 2.0, field.w - 28.0, 2.0), 1.0, t.accent);
                 d.icon("\u{E721}", Rect::new(field.x + 12.0, field.y, 18.0, field.h), 16.0, t.ink);
@@ -317,8 +315,8 @@ impl Start {
         Ok(moving)
     }
     /// When the caret next needs drawing.
-    pub fn blinked(&self) -> bool { self.open && self.blink.elapsed().as_millis() / 530 != self.half_drawn }
-    pub fn next_blink(&self) -> u32 { 530 - (self.blink.elapsed().as_millis() % 530) as u32 }
+    pub fn blinked(&self) -> bool { self.open && self.typing.blinked() }
+    pub fn next_blink(&self) -> u32 { self.typing.next_blink() }
 
     fn at(&self, x: f32, y: f32) -> Option<Spot> {
         let l = self.list();
@@ -332,6 +330,8 @@ impl Start {
     }
 
     pub fn event(&mut self, e: &Ev, st: &State) -> Option<Act> {
+        // still fading away: the second half of a double click must not open the app again
+        if !self.open { return None }
         let (x, y) = e.at(self.glass.scale);
         let lit = self.rail.lit();
         match self.rail.event(e, (x, y), self.list(), self.long, self.scroll.pos) {
@@ -349,11 +349,8 @@ impl Start {
             WM_CHAR => {
                 // control characters arrive here too: backspace, copy and so on
                 if e.w < 32 || e.w == 127 { return None }
-                // emoji and rare characters come in two halves
-                let c = e.w as u16;
-                if (0xD800..0xDC00).contains(&c) { self.half = c; return None }
-                let both = [std::mem::take(&mut self.half), c];
-                self.type_text(&String::from_utf16_lossy(if both[0] != 0 { &both } else { &both[1..] }), st);
+                let s = self.typing.letter(e.w as u16)?;
+                self.type_text(&s, st);
                 None
             }
             WM_KEYDOWN => self.key(VIRTUAL_KEY(e.w as u16), st),
@@ -361,25 +358,14 @@ impl Start {
         }
     }
     fn type_text(&mut self, s: &str, st: &State) { self.edit.insert(s); self.typed(st) }
-    fn typed(&mut self, st: &State) { self.blink = Instant::now(); self.slide.1 = 0.0; self.fill(st); self.place_ime() }
+    fn typed(&mut self, st: &State) { self.typing.now(); self.slide.1 = 0.0; self.fill(st); self.place_ime() }
     /// Puts the Chinese input window next to the search box.
-    fn place_ime(&self) {
-        let f = self.field();
-        let k = self.glass.scale;
-        unsafe {
-            let i = ImmGetContext(self.glass.hwnd);
-            if i.is_invalid() { return }
-            let c = COMPOSITIONFORM { dwStyle: CFS_POINT, ptCurrentPos: POINT { x: ((f.x + 41.0) * k) as i32, y: ((f.y + 12.0) * k) as i32 }, ..Default::default() };
-            let _ = ImmSetCompositionWindow(i, &c);
-            let _ = ImmReleaseContext(self.glass.hwnd, i);
-        }
-    }
+    fn place_ime(&self) { let f = self.field(); super::place_ime(self.glass.hwnd, self.glass.scale, f.x + 41.0, f.y + 12.0) }
 
     fn key(&mut self, k: VIRTUAL_KEY, st: &State) -> Option<Act> {
-        let down = |v: VIRTUAL_KEY| unsafe { GetKeyState(v.0 as i32) } < 0;
-        let (ctrl, shift) = (down(VK_CONTROL), down(VK_SHIFT));
+        let (ctrl, shift) = held();
         self.dirty = true;
-        self.blink = Instant::now();
+        self.typing.now();
         match k {
             VK_ESCAPE => {
                 if !self.edit.is_empty() { self.edit.clear(); self.typed(st) } else if self.view == View::All { self.go(View::Home, st) } else { return Some(Act::CloseMenu) }
@@ -433,11 +419,10 @@ impl Start {
             Spot::Toggle => { self.go(if self.view == View::Home { View::All } else { View::Home }, st); None }
             Spot::Power => Some(Act::Power(Power::ShutDown)),
             Spot::More => Some(Act::PowerMenu),
-            Spot::Side(i) => Some(if SIDE[i].2 == "run" { Act::RunBox } else { Act::Open(SIDE[i].2.into()) }),
+            Spot::Side(i) => Some(if SIDE[i].1 == "run" { Act::RunBox } else { Act::Open(SIDE[i].1.into()) }),
             Spot::Row(i) => match self.rows.get(i)?.kind.clone() {
                 Kind::App(a) => { let id = st.apps.get(a)?.id.clone(); Some(if how == How::Admin { Act::OpenAdmin(id) } else { Act::Open(id) }) }
-                Kind::Setting(i) if SETTINGS[i].1 == OWN => Some(Act::Custom),
-                Kind::Setting(i) => Some(Act::Open(format!("ms-settings:{}", SETTINGS[i].1))),
+                Kind::Setting(i) => Some(setting(i)),
                 Kind::Files => Some(Act::FindFiles(self.edit.text().trim().into())),
                 Kind::Folder { path, .. } => {
                     if !self.unfolded.remove(&path) { self.unfolded.insert(path); }
@@ -455,6 +440,8 @@ impl Start {
     }
 }
 
+/// Opens one of `SETTINGS`.
+pub fn setting(i: usize) -> Act { if SETTINGS[i].1 == OWN { Act::Custom } else { Act::Open(format!("ms-settings:{}", SETTINGS[i].1)) } }
 /// The account name; one written all in capitals reads better as an ordinary name.
 fn person() -> String {
     let n = std::env::var("USERNAME").unwrap_or_default();

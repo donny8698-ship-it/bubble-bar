@@ -46,9 +46,14 @@ fn run(rx: Receiver<Ask>, tell: Sender<News>, wake: Wake) -> Result<()> {
     let l = UserNotificationListener::Current()?;
     let mut ok = l.GetAccessStatus()?;
     if ok == UserNotificationListenerAccessStatus::Unspecified { ok = l.RequestAccessAsync()?.join()? }
-    let ok = ok == UserNotificationListenerAccessStatus::Allowed;
     let say = |n: News| { let r = tell.send(n).is_ok(); wake.now(); r };
-    if !say(News::Allowed(ok)) || !ok { return Ok(()) }
+    if ok != UserNotificationListenerAccessStatus::Allowed && !say(News::Allowed(false)) { return Ok(()) }
+    // it can still be allowed in Windows' settings, where the bubble sends people
+    while ok != UserNotificationListenerAccessStatus::Allowed {
+        if let Err(RecvTimeoutError::Disconnected) = rx.recv_timeout(Duration::from_secs(3)) { return Ok(()) }
+        ok = l.GetAccessStatus()?;
+    }
+    if !say(News::Allowed(true)) { return Ok(()) }
     let ui: IUIAutomation = unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER)? };
     let (mut list, mut cards): (Vec<Note>, Vec<Card>) = (vec![], vec![]);
     let mut listed: Option<Instant> = None;

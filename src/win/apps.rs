@@ -35,12 +35,7 @@ pub fn expand(id: &str) -> Option<String> {
     if id.get(1..3) == Some(":\\") { return Some(id.to_lowercase()) }
     let (g, rest) = id.strip_prefix('{')?.split_once('}')?;
     let g = GUID::try_from(g).ok()?;
-    unsafe {
-        let p = SHGetKnownFolderPath(&g, KF_FLAG_DEFAULT, None).ok()?;
-        let s = p.to_string().ok();
-        CoTaskMemFree(Some(p.0.cast()));
-        Some(format!("{}{rest}", s?).to_lowercase())
-    }
+    Some(format!("{}{rest}", super::files::known(&g)?).to_lowercase())
 }
 
 /// Shortcut name to the folder it sits in under Start Menu\Programs.

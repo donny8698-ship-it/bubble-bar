@@ -4,7 +4,7 @@
 use super::{tidefiles, util::*};
 use crate::core::tide::{self, Provider, Reading};
 use serde_json::{Value, json};
-use std::{io::{BufRead, BufReader, Write}, os::windows::process::CommandExt, path::{Path, PathBuf}, process::{Child, Command, Stdio}, sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel}, time::{Duration, Instant}};
+use std::{io::{BufRead, BufReader, Write}, os::windows::process::CommandExt, path::{Path, PathBuf}, process::{Child, ChildStdout, Command, Stdio}, sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel}, time::{Duration, Instant}};
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub enum Link {
@@ -68,15 +68,19 @@ fn plain_path(p: &str) -> String {
 }
 fn command_of(v: &Value) -> Option<&str> { v.get("command").and_then(Value::as_str) }
 
+/// The status line in a program's settings.
+fn current(p: Provider) -> Option<Value> {
+    let v: Value = serde_json::from_str(std::fs::read_to_string(settings(p)).ok()?.trim_start_matches('\u{feff}')).ok()?;
+    v.get("statusLine").filter(|l| !l.is_null()).cloned()
+}
 pub fn state(p: Provider) -> Link {
     if find(p).is_none() { return Link::Missing }
     if p == Provider::ChatGpt { return if marker().exists() { Link::On } else { Link::Off } }
-    let v = std::fs::read_to_string(settings(p)).ok().and_then(|t| serde_json::from_str::<Value>(t.trim_start_matches('\u{feff}')).ok());
-    match v.as_ref().and_then(|v| v.get("statusLine")).filter(|l| !l.is_null()) {
+    match current(p) {
         None => Link::Off,
-        Some(l) if command_of(l) == command_of(&status_line(p, &here())) => Link::On,
+        Some(l) if command_of(&l) == command_of(&status_line(p, &here())) => Link::On,
         // ours, from a folder Bubble Bar has since left
-        Some(l) if command_of(l).is_some_and(|c| c.contains("bubble-tide")) => Link::Off,
+        Some(l) if command_of(&l).is_some_and(|c| c.contains("bubble-tide")) => Link::Off,
         Some(_) => Link::Taken,
     }
 }
@@ -108,10 +112,7 @@ fn cut(s: &str, i: usize, key: usize) -> Option<String> {
     Some(match after.trim_start().strip_prefix(',') { Some(rest) => format!("{before}{rest}"), None => format!("{}{after}", before.strip_suffix(',').unwrap_or(before)) })
 }
 /// The line in a program's settings, when it is Bubble Bar's.
-fn ours(p: Provider) -> bool {
-    let v = std::fs::read_to_string(settings(p)).ok().and_then(|t| serde_json::from_str::<Value>(t.trim_start_matches('\u{feff}')).ok());
-    v.as_ref().and_then(|v| v.get("statusLine")).and_then(command_of).is_some_and(|c| c.contains("bubble-tide"))
-}
+fn ours(p: Provider) -> bool { current(p).as_ref().and_then(command_of).is_some_and(|c| c.contains("bubble-tide")) }
 /// After installing: status lines that were already ours point to the new folder.
 pub fn follow(dir: &Path) { for p in [Provider::Claude, Provider::Gemini] { if ours(p) { let _ = put_line(p, Some(&status_line(p, dir))); } } }
 /// Before removing: takes them out again.
@@ -128,6 +129,12 @@ fn put_line(p: Provider, line: Option<&Value>) -> Result<(), &'static str> {
 
 #[derive(Debug, PartialEq)]
 enum Trouble { SignedOut, NoLimits, Failed }
+/// What a program says, line by line as it comes.
+fn lines(from: ChildStdout) -> Receiver<String> {
+    let (tell, heard) = channel();
+    std::thread::spawn(move || for l in BufReader::new(from).lines().map_while(Result::ok) { if tell.send(l).is_err() { break } });
+    heard
+}
 /// Asks Codex for the limits, as its own documentation describes (`codex app-server`).
 fn limits(codex: &Path) -> Result<Reading, Trouble> {
     let mut c = Command::new(codex).arg("app-server").current_dir(data_dir()).creation_flags(NO_WINDOW).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().map_err(|_| Trouble::Failed)?;
@@ -150,8 +157,7 @@ fn talk(c: &mut Child) -> Result<Reading, Trouble> {
         json!({"method": "account/read", "id": 1, "params": {"refreshToken": false}}),
         json!({"method": "account/rateLimits/read", "id": 2}),
     ] { writeln!(to, "{m}").map_err(|_| Trouble::Failed)? }
-    let (tell, heard) = channel();
-    std::thread::spawn(move || for l in BufReader::new(from).lines().map_while(Result::ok) { if tell.send(l).is_err() { break } });
+    let heard = lines(from);
     let end = Instant::now() + Duration::from_secs(25);
     let (mut who, mut got) = (None, None);
     while who.is_none() || got.is_none() {
@@ -173,46 +179,43 @@ fn talk(c: &mut Child) -> Result<Reading, Trouble> {
     match v.get("result") { Some(r) => tide::parse_codex_limits(r, now()).ok_or(Trouble::NoLimits), None => Err(Trouble::Failed) }
 }
 
+/// Runs Claude Code on the side for the first line `read` can use, and ends it when it takes too long.
+fn ask_claude<T>(exe: &Path, args: &[&str], within: Duration, read: impl Fn(&str) -> Option<T>) -> Option<T> {
+    let mut c = Command::new(exe).args(args).env("DISABLE_AUTOUPDATER", "1").current_dir(data_dir()).creation_flags(NO_WINDOW | QUIET).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().ok()?;
+    let heard = lines(c.stdout.take()?);
+    let end = Instant::now() + within;
+    let mut got = None;
+    // until it has finished by itself
+    while let Ok(l) = heard.recv_timeout(end.saturating_duration_since(Instant::now())) { got = got.or_else(|| read(&l)) }
+    end_all(&mut c);
+    got
+}
 /// Claude Code's status line stays silent in the desktop app, so once connected its `/usage` is asked for as well.
 /// Claude Code answers that itself: no model is used and nothing is counted.
 fn claude_limits(exe: &Path) -> Option<Reading> {
-    let mut c = Command::new(exe).args(["-p", "/usage", "--output-format", "stream-json", "--verbose", "--no-session-persistence", "--setting-sources", "", "--strict-mcp-config", "--tools", ""])
-        .env("DISABLE_AUTOUPDATER", "1").current_dir(data_dir()).creation_flags(NO_WINDOW | QUIET).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().ok()?;
-    let from = c.stdout.take()?;
-    let (tell, heard) = channel();
-    std::thread::spawn(move || for l in BufReader::new(from).lines().map_while(Result::ok) { if tell.send(l).is_err() { break } });
-    let end = Instant::now() + Duration::from_secs(45);
-    let mut got = None;
-    // until it has finished by itself
-    while let Ok(l) = heard.recv_timeout(end.saturating_duration_since(Instant::now())) { got = got.or_else(|| tide::parse_claude_report(&l, now())) }
-    end_all(&mut c);
-    got
+    ask_claude(exe, &["-p", "/usage", "--output-format", "stream-json", "--verbose", "--no-session-persistence", "--setting-sources", "", "--strict-mcp-config", "--tools", ""], Duration::from_secs(45), |l| tide::parse_claude_report(l, now()))
 }
 /// Older versions have no such report, and might take the word for a question to Claude.
 fn reports(version: &str) -> bool {
     let mut n = version.split(|c: char| !c.is_ascii_digit()).map_while(|x| x.parse::<u32>().ok());
     (n.next(), n.next(), n.next()) >= (Some(2), Some(1), Some(273))
 }
-fn can_report(exe: &Path) -> bool {
-    Command::new(exe).arg("--version").env("DISABLE_AUTOUPDATER", "1").current_dir(data_dir()).creation_flags(NO_WINDOW | QUIET).stdin(Stdio::null()).stderr(Stdio::null()).output().is_ok_and(|o| reports(&String::from_utf8_lossy(&o.stdout)))
-}
+/// None when it does not say which version it is.
+fn can_report(exe: &Path, within: Duration) -> Option<bool> { ask_claude(exe, &["--version"], within, |l| (!l.trim().is_empty()).then(|| reports(l))) }
 /// Keeps Claude's figures recent for as long as it is connected. `look` hears when someone looks at them.
 fn watch_claude(look: Receiver<()>) {
-    let (mut tried, mut able): (Option<Instant>, Option<std::time::SystemTime>) = (None, None);
+    let mut tried: Option<Instant> = None;
+    let mut able: Option<(Option<std::time::SystemTime>, bool)> = None;
     let mut most = EVERY;
     loop {
-        let old = |d: Duration| tried.is_none_or(|t| t.elapsed() >= d) && tidefiles::read(Provider::Claude).is_none_or(|r| now() - r.read_at >= d.as_secs() as i64);
-        if state(Provider::Claude) == Link::On && old(most) && let Some(exe) = find(Provider::Claude) {
+        // whatever the status line says meanwhile: it can be repeating old figures
+        if state(Provider::Claude) == Link::On && tried.is_none_or(|t| t.elapsed() >= most) && let Some(exe) = find(Provider::Claude) {
             tried = Some(Instant::now());
             // asked again only when the program has been updated
             let made = exe.metadata().and_then(|m| m.modified()).ok();
-            if able.is_none() || able != made { able = can_report(&exe).then_some(made).flatten() }
+            if able.is_none_or(|a| a.0 != made) { able = can_report(&exe, Duration::from_secs(20)).map(|b| (made, b)) }
             // someone may have disconnected meanwhile
-            if able.is_some() && let Some(r) = claude_limits(&exe) && state(Provider::Claude) == Link::On {
-                let f = tidefiles::saved(Provider::Claude);
-                if let Some(d) = f.parent() { let _ = std::fs::create_dir_all(d); }
-                let _ = write_whole(&f, &tide::save(&r));
-            }
+            if able.is_some_and(|a| a.1) && let Some(r) = claude_limits(&exe) && state(Provider::Claude) == Link::On { let _ = tidefiles::write(Provider::Claude, &r); }
         }
         most = match look.recv_timeout(Duration::from_secs(60)) { Ok(()) => RECENT, Err(RecvTimeoutError::Timeout) => EVERY, Err(_) => return };
     }
@@ -336,10 +339,17 @@ mod tests {
         for (n, lines, want) in [("claude-ok", vec!["{\"type\":\"system\"}", "not json", report, "{\"type\":\"result\"}"], Some(93.0)), ("claude-out", vec!["{\"type\":\"result\"}"], None)] {
             let f = pretend(n, &lines);
             assert_eq!(claude_limits(&f).and_then(|r| r.short).map(|l| l.used), want, "{n}");
-            assert!(!can_report(&f));
+            assert_eq!(can_report(&f, Duration::from_secs(20)), Some(false));
             std::fs::remove_dir_all(f.parent().unwrap()).unwrap();
         }
         assert!(claude_limits(Path::new("C:\\none\\claude.exe")).is_none());
+        // one that never answers is given up on
+        let f = pretend("claude-stuck", &[]);
+        std::fs::write(&f, "@ping -n 30 127.0.0.1 >nul\r\n").unwrap();
+        let began = Instant::now();
+        assert_eq!(can_report(&f, Duration::from_millis(500)), None);
+        assert!(began.elapsed() < Duration::from_secs(15), "{:?}", began.elapsed());
+        std::fs::remove_dir_all(f.parent().unwrap()).unwrap();
     }
     /// A stand-in for Codex, saying what it is given.
     fn pretend(name: &str, lines: &[&str]) -> PathBuf {

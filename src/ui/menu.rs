@@ -17,6 +17,7 @@ pub struct Menu {
     pub glass: Glass,
     pub body: Body,
     pub screen: Screen,
+    place: Place,
     size: (f32, f32),
     born: Instant,
     on: Option<usize>,
@@ -33,25 +34,37 @@ const COLS: usize = 5;
 pub struct Place { pub x: f32, pub bottom: f32 }
 
 impl Menu {
-    pub fn new(st: &State, screen: Screen, body: Body, p: Place, child: bool) -> Result<Self> {
-        let size = match &body {
+    /// How large it is, and where its window goes in pixels.
+    fn spot(st: &State, screen: &Screen, body: &Body, p: &Place) -> ((f32, f32), (i32, i32)) {
+        let size = match body {
             Body::List(v) => {
                 let w = v.iter().map(|i| match i { Item::Do { text, pic, .. } => st.g.measure(text, 13.0, false) + if *pic == Pic::None { 24.0 } else { 54.0 }, Item::Head(t) => st.g.measure(t, 12.0, true) + 24.0, _ => 0.0 }).fold(150.0, f32::max);
                 (w.min(320.0) + 12.0, v.iter().map(Item::h).sum::<f32>() + 12.0)
             }
-            Body::Icons => { let n = st.tray.iter().filter(|i| !i.shown).count().max(1); (COLS.min(n) as f32 * CELL + 16.0, n.div_ceil(COLS) as f32 * CELL + 16.0) }
+            Body::Icons => { let n = Self::hidden(st).len().max(1); (COLS.min(n) as f32 * CELL + 16.0, n.div_ceil(COLS) as f32 * CELL + 16.0) }
         };
-        let sw = (screen.all.right - screen.all.left) as f32 / screen.scale;
-        let sh = (screen.all.bottom - screen.all.top) as f32 / screen.scale;
+        let (sw, sh) = screen.size();
         let size = (size.0, size.1.min(sh - FOOT - 40.0));
         let x = (p.x - size.0 / 2.0).clamp(8.0, (sw - size.0 - 8.0).max(8.0)) - M;
         let y = (p.bottom - size.1).max(8.0) - M;
-        let at = (screen.all.left + (x * screen.scale) as i32, screen.all.top + (y * screen.scale) as i32);
+        (size, (screen.all.left + (x * screen.scale) as i32, screen.all.top + (y * screen.scale) as i32))
+    }
+    pub fn new(st: &State, screen: Screen, body: Body, place: Place, child: bool) -> Result<Self> {
+        let (size, at) = Self::spot(st, &screen, &body, &place);
         let glass = Glass::new(&st.g, POP, w!("Menu"), at, (size.0 + 2.0 * M, size.1 + 2.0 * M), screen.scale, WINDOW_EX_STYLE(0))?;
         super::solid(glass.hwnd, screen.scale, Some(&[Rect::new(M, M, size.0, size.1)]));
-        Ok(Self { glass, body, screen, size, born: Instant::now(), on: None, dirty: true, child, clicks: Clicks::default() })
+        Ok(Self { glass, body, screen, place, size, born: Instant::now(), on: None, dirty: true, child, clicks: Clicks::default() })
     }
     pub fn id(&self) -> isize { self.glass.hwnd.0 as isize }
+    /// Makes room for as many hidden icons as there are now. False when there are none left.
+    pub fn refit(&mut self, st: &State) -> bool {
+        if Self::hidden(st).is_empty() { return false }
+        let (size, at) = Self::spot(st, &self.screen, &self.body, &self.place);
+        if size == self.size { return true }
+        (self.size, self.on) = (size, None);
+        super::solid(self.glass.hwnd, self.screen.scale, Some(&[Rect::new(M, M, size.0, size.1)]));
+        self.glass.place(at, (size.0 + 2.0 * M, size.1 + 2.0 * M), self.screen.scale).is_ok()
+    }
 
     fn rows(&self) -> Vec<(usize, Rect)> {
         let Body::List(v) = &self.body else { return vec![] };

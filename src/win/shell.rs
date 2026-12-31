@@ -3,10 +3,10 @@
 use super::{taskbar, util::*};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::time::{Duration, Instant};
-use windows::Win32::{Foundation::RECT, Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow}, System::{Com::*, Threading::GetCurrentThreadId}, UI::{Accessibility::*, Input::KeyboardAndMouse::*, WindowsAndMessaging::{GetForegroundWindow, GetWindowRect}}};
+use windows::Win32::{Foundation::RECT, Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow}, System::Com::*, UI::{Accessibility::*, Input::KeyboardAndMouse::*, WindowsAndMessaging::{GetForegroundWindow, GetWindowRect}}};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Panel { Calendar, Quick, Widgets, TaskView, Input, Desktop }
+pub enum Panel { Calendar, Quick, TaskView, Input, Desktop }
 
 #[derive(Clone, Debug, PartialEq, Default)]
 pub struct Read { pub weather: Option<String>, pub pins: Vec<String>, pub network: String }
@@ -24,7 +24,6 @@ pub fn start(news: Sender<Read>, wake: Wake) -> Sender<Ask> {
 }
 
 fn run(rx: Receiver<Ask>, news: Sender<Read>, wake: Wake) {
-    let _ = unsafe { GetCurrentThreadId() };
     let mut next = Instant::now();
     loop {
         match rx.recv_timeout(next.saturating_duration_since(Instant::now())) {
@@ -113,7 +112,6 @@ fn press(p: Panel, screen_x: i32) -> bool {
     let hit = match p {
         Panel::Calendar => class("SystemTray.OmniButton"),
         Panel::Quick => class("SystemTray.AccentButton").or(class("SystemTray.OmniButtonRight")),
-        Panel::Widgets => b.iter().find(|f| f.id == "WidgetsButton"),
         Panel::TaskView => b.iter().find(|f| f.id == "TaskViewButton"),
         // the hidden-icons arrow comes first, the keyboard list after it
         Panel::Input => b.iter().filter(|f| f.class == "SystemTray.NormalButton").nth(1),
@@ -127,7 +125,7 @@ fn press(p: Panel, screen_x: i32) -> bool {
 }
 
 fn fallback(p: Panel) {
-    win_plus(match p { Panel::Calendar => VK_N, Panel::Quick => VK_A, Panel::Widgets => VK_W, Panel::TaskView => VK_TAB, Panel::Input => VK_SPACE, Panel::Desktop => VK_D });
+    win_plus(match p { Panel::Calendar => VK_N, Panel::Quick => VK_A, Panel::TaskView => VK_TAB, Panel::Input => VK_SPACE, Panel::Desktop => VK_D });
 }
 
 /// Marks key presses we make ourselves, so our own keyboard hook ignores them.

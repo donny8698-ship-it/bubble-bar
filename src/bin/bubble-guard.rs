@@ -3,7 +3,7 @@
 #![windows_subsystem = "windows"]
 use bubble_bar::win::{taskbar, util::*};
 use std::time::Duration;
-use windows::{Win32::{Foundation::*, System::Threading::*, UI::WindowsAndMessaging::*}, core::*};
+use windows::Win32::{Foundation::*, System::Threading::*, UI::WindowsAndMessaging::*};
 
 /// Another failure inside this time leaves the Windows taskbar in place.
 const AGAIN: i64 = 600;
@@ -41,7 +41,7 @@ fn main() {
 fn answers(pid: u32) -> bool {
     unsafe {
         let mut last = None;
-        while let Ok(h) = FindWindowExW(None, last, w!("BubbleBar"), None) {
+        while let Ok(h) = FindWindowExW(None, last, bubble_bar::ui::BAR, None) {
             if h.is_invalid() { break }
             last = Some(h);
             if pid_of(h) == pid { return SendMessageTimeoutW(h, WM_NULL, WPARAM(0), LPARAM(0), SMTO_BLOCK, 1000, None).0 != 0 }

@@ -70,7 +70,7 @@ const SWING: f32 = 0.33;
 impl Bubble {
     pub fn new(st: &State, screen: Screen, kind: Kind, from: Hit, anchor: f32, lift: f32) -> Result<Self> {
         let k = screen.scale;
-        let (sw, sh) = ((screen.all.right - screen.all.left) as f32 / k, (screen.all.bottom - screen.all.top) as f32 / k);
+        let (sw, sh) = screen.size();
         let w = match kind { Kind::Gauges => gauges::W, Kind::Notes => board::NOTES_W, Kind::Widgets => board::WIDGETS_W };
         let left = (anchor - w / 2.0).clamp(12.0, (sw - w - 12.0).max(12.0));
         let room = (sh - FOOT - lift - 12.0 - 16.0).max(200.0);
@@ -141,9 +141,7 @@ impl Bubble {
 
         let mut moving = !calm && (self.ending.is_some() || age < OPEN * 1.3 + 0.1);
         if self.kind == Kind::Gauges {
-            let p = st.provider();
-            let read = st.tide[p as usize];
-            let short = gauges::figure(crate::core::tide::pair(read)[0].1, read.map_or(0, |r| r.read_at)).0.unwrap_or(0.0);
+            let short = gauges::limits(st)[0].v.unwrap_or(0.0);
             for (s, v) in [(&mut self.needles.0, st.load.cpu), (&mut self.needles.1, short)] {
                 if calm { s.snap(v) }
                 // like switching the ignition on: right round, then down to the real figure
@@ -165,7 +163,7 @@ impl Bubble {
                 Kind::Notes => { board::notes(d, st, skin, scroll, month, hover, say); rail.draw(d, t, line.0, line.1, scroll) }
                 Kind::Widgets => board::widgets(d, st, skin, month, hover, say),
             }
-            if let Some((r, ..)) = focus.and_then(|f| say.spots.get(f)) { let r = r.grow(-1.0); d.line(r, 15.0, 2.0, &d.gradient((r.x, 0.0), (r.x + r.w, 0.0), &[(0.0, t.accent), (1.0, t.accent)])) }
+            if let Some((r, ..)) = focus.and_then(|f| say.spots.get(f)) { let r = r.grow(-1.0); d.edge(r, 15.0, 2.0, t.accent) }
         };
         // the needles swing while the gauges open, so those are drawn afresh each time; their text is plain
         let sizing = !calm && (sx != 1.0 || sy != 1.0 || inside < 1.0);

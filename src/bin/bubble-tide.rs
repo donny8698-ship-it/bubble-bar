@@ -11,9 +11,9 @@ fn main() {
     let t = t.trim_start_matches('\u{feff}');
     let got = tide::parse_antigravity(t, now()).map(|r| (Provider::Gemini, r)).or_else(|| tide::parse_claude(t, now()).map(|r| (Provider::Claude, r)));
     let Some((p, r)) = got else { println!("Usage not available yet"); return };
-    let f = tidefiles::saved(p);
-    if let Some(d) = f.parent() { let _ = std::fs::create_dir_all(d); }
-    if let Err(e) = write_whole(&f, &tide::save(&r)) { eprintln!("bubble-tide: {e}") }
+    // Bubble Bar asks Claude Code as well; Antigravity's status line is the only source of its figures
+    let news = if p == Provider::Claude { tide::newer(tidefiles::read(p), r) } else { Some(r) };
+    if let Some(n) = news && let Err(e) = tidefiles::write(p, &n) { eprintln!("bubble-tide: {e}") }
     let part = |n: &str, l: Option<tide::Limit>| l.map(|l| format!("{n} {:.0}%", l.used));
     println!("{}", [part("5-hour", r.short), part("Weekly", r.week)].into_iter().flatten().collect::<Vec<_>>().join("  "));
 }

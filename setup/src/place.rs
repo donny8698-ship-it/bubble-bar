@@ -51,7 +51,7 @@ fn unpack() -> Option<Vec<(String, Vec<u8>)>> {
 
 /// Closes whichever copy runs. True when one did.
 fn close() -> std::result::Result<bool, String> {
-    let runs = || unsafe { OpenMutexW(SYNCHRONIZATION_SYNCHRONIZE, false, w!("Local\\BubbleBar")).is_ok_and(|h| { let _ = CloseHandle(h); true }) };
+    let runs = || unsafe { OpenMutexW(SYNCHRONIZATION_SYNCHRONIZE, false, ui::RUNNING).is_ok_and(|h| { let _ = CloseHandle(h); true }) };
     if !runs() { return Ok(false) }
     ui::quit_running();
     for _ in 0..100 { if !runs() { return Ok(true) } std::thread::sleep(Duration::from_millis(100)); }

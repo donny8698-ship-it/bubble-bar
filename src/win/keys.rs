@@ -48,7 +48,7 @@ extern "system" fn hook(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
         let held = |v: VIRTUAL_KEY| GetAsyncKeyState(v.0 as i32) < 0;
         if held(VK_SHIFT) || held(VK_CONTROL) || held(VK_MENU) { return next() }
         let ours = match vk { VK_S => Key::Search, VK_T => Key::Apps, VK_B => Key::Tray, VIRTUAL_KEY(n @ 0x31..=0x39) => Key::App(n as usize - 0x31), _ => return next() };
-        if down { shell::send(&[shell::key(NOTHING, false), shell::key(NOTHING, true)]); tell(ours) }
+        if down { shell::claim_input(); tell(ours) }
         LRESULT(1)
     }
 }

@@ -48,7 +48,7 @@ fn look() {
 fn front() {
     let h = unsafe { GetForegroundWindow() };
     if h.is_invalid() || pid_of(h) == std::process::id() { return }
-    let root = unsafe { GetAncestor(h, GA_ROOTOWNER) }.0 as isize;
+    let root = wins::with_button(h).0 as isize;
     W.with_borrow_mut(|w| if let Some(w) = w && w.front != root { w.front = root; let _ = w.to.send(Seen::Front(root)); w.wake.now() });
 }
 

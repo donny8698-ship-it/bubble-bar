@@ -5,6 +5,11 @@ use std::{fs::File, io::{Read, Seek, SeekFrom}, path::{Path, PathBuf}, time::Sys
 
 pub fn saved(p: Provider) -> PathBuf { data_dir().join("tide").join(format!("{}.json", p.key())) }
 
+pub fn write(p: Provider, r: &Reading) -> std::io::Result<()> {
+    let f = saved(p);
+    if let Some(d) = f.parent() { std::fs::create_dir_all(d)?; }
+    write_whole(&f, &tide::save(r))
+}
 pub fn read(p: Provider) -> Option<Reading> {
     let own = std::fs::read_to_string(saved(p)).ok().and_then(|t| tide::load(&t));
     if p != Provider::ChatGpt { return own }

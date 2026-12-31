@@ -40,7 +40,7 @@ const BUTTONS: [(&str, Switch); 8] = [("Search", Switch::Search), ("Task View", 
 impl Custom {
     pub fn new(st: &State, screen: Screen, lift: f32) -> Result<Self> {
         let k = screen.scale;
-        let (sw, sh) = ((screen.all.right - screen.all.left) as f32 / k, (screen.all.bottom - screen.all.top) as f32 / k);
+        let (sw, sh) = screen.size();
         let (x, y) = (((sw - W) / 2.0).max(0.0) - M, (sh - FOOT - lift - 22.0 - H).max(0.0) - M);
         let at = (screen.all.left + (x * k) as i32, screen.all.top + (y * k) as i32);
         let glass = Glass::new(&st.g, POP, w!("Bubble Bar settings"), at, (W + 2.0 * M, H + 2.0 * M), k, WINDOW_EX_STYLE(0))?;
@@ -181,7 +181,7 @@ impl Custom {
                 d.text(if undo { "Undo" } else { "Back to defaults" }, b, 13.0, false, t.ink, Align::Center);
                 spots.push((b, Ctl::Reset));
                 spots.push((x, Ctl::Close));
-                if let Some((r, _)) = spots.iter().find(|s| Some(s.1) == focus) { let r = if matches!(focus, Some(Ctl::Flip(_) | Ctl::SignIn)) { Rect::new(r.x - 10.0, r.y + 5.0, r.w + 20.0, r.h - 10.0) } else { r.grow(1.0) }; d.line(r, 15.0, 2.0, &d.gradient((r.x, 0.0), (r.x + r.w, 0.0), &[(0.0, t.accent), (1.0, t.accent)])) }
+                if let Some((r, _)) = spots.iter().find(|s| Some(s.1) == focus) { let r = if matches!(focus, Some(Ctl::Flip(_) | Ctl::SignIn)) { Rect::new(r.x - 10.0, r.y + 5.0, r.w + 20.0, r.h - 10.0) } else { r.grow(1.0) }; d.edge(r, 15.0, 2.0, t.accent) }
             });
         })?;
         self.spots = spots;
@@ -304,7 +304,7 @@ fn slider(d: &Pen, t: &Theme, r: Rect, l: Level, at: f32, dragged: Option<Level>
     let tube = Rect::new(r.x, r.y + r.h / 2.0 - 7.0, r.w, 14.0);
     let x = r.x + KNOB + at * (r.w - 2.0 * KNOB);
     d.fill(tube, 7.0, t.sheet);
-    d.line(tube.grow(-0.5), 6.5, 1.0, &d.gradient((r.x, 0.0), (r.x + r.w, 0.0), &[(0.0, t.line), (1.0, t.line)]));
+    d.edge(tube.grow(-0.5), 6.5, 1.0, t.line);
     let full = Rect::new(tube.x + 1.5, tube.y + 1.5, (x - tube.x + 4.0).max(11.0), 11.0);
     d.fill_with(full, 5.5, &d.gradient((full.x, 0.0), (full.x + full.w, 0.0), &[(0.0, t.accent.fade(0.45)), (1.0, t.accent.fade(0.9))]));
     let size = if dragged == Some(l) { 13.5 } else if hover == Some(Ctl::Slide(l)) { 12.5 } else { 11.5 };
@@ -314,7 +314,7 @@ fn slider(d: &Pen, t: &Theme, r: Rect, l: Level, at: f32, dragged: Option<Level>
 fn toggle(d: &Pen, t: &Theme, r: Rect, at: f32, lit: bool) {
     d.fill(r, r.h / 2.0, if lit { t.hover } else { t.sheet });
     d.fill(r, r.h / 2.0, t.accent.fade(0.75 * at.clamp(0.0, 1.0)));
-    d.line(r.grow(-0.5), r.h / 2.0, 1.0, &d.gradient((r.x, 0.0), (r.x + r.w, 0.0), &[(0.0, t.line), (1.0, t.line)]));
+    d.edge(r.grow(-0.5), r.h / 2.0, 1.0, t.line);
     let x = r.x + 13.0 + at.clamp(-0.08, 1.08) * (r.w - 26.0);
     droplet(d, x, r.y + r.h / 2.0, 9.0, if t.dark { Color(255, 255, 255, 0.55 + 0.4 * at.clamp(0.0, 1.0)) } else { Color(255, 255, 255, 1.0) });
 }
