@@ -670,7 +670,9 @@ impl App {
                 let mut p = POINT::default();
                 unsafe { let _ = GetCursorPos(&mut p); }
                 if let Some(i) = self.st.tray.iter().find(|i| i.i.key == k) { tray::click(&i.i, c, p.x, p.y) }
-                self.menu = None;
+                // many programs open on a double click only, so the hidden icons wait for a second one;
+                // a program that comes forward on the first takes the keyboard, and that closes them
+                if c != tray::Click::Left || bar.is_some() { self.menu = None }
                 self.tip = None;
             }
             Act::HiddenIcons => {

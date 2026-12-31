@@ -1,6 +1,6 @@
 //! Small glass menus: app options, power, more apps, hidden icons.
 use super::{state::*, *};
-use crate::win::{glass::*, status::*, tray::{Click, Key}};
+use crate::{core::clicks::{Clicks, Tap}, win::{glass::*, status::*, tray::{Click, Key}}};
 use std::time::Instant;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -23,6 +23,7 @@ pub struct Menu {
     pub dirty: bool,
     /// Opened from Start or the search, which stays open behind it.
     pub child: bool,
+    clicks: Clicks<Key>,
 }
 const M: f32 = 14.0;
 const CELL: f32 = 40.0;
@@ -48,7 +49,7 @@ impl Menu {
         let at = (screen.all.left + (x * screen.scale) as i32, screen.all.top + (y * screen.scale) as i32);
         let glass = Glass::new(&st.g, POP, w!("Menu"), at, (size.0 + 2.0 * M, size.1 + 2.0 * M), screen.scale, WINDOW_EX_STYLE(0))?;
         super::solid(glass.hwnd, screen.scale, Some(&[Rect::new(M, M, size.0, size.1)]));
-        Ok(Self { glass, body, screen, size, born: Instant::now(), on: None, dirty: true, child })
+        Ok(Self { glass, body, screen, size, born: Instant::now(), on: None, dirty: true, child, clicks: Clicks::default() })
     }
     pub fn id(&self) -> isize { self.glass.hwnd.0 as isize }
 
@@ -107,12 +108,13 @@ impl Menu {
             Body::List(v) => self.rows().into_iter().find(|(i, r)| r.has(x, y) && matches!(v[*i], Item::Do { .. })).map(|x| x.0),
             Body::Icons => (0..Self::hidden(st).len()).find(|i| Self::cell(*i).has(x, y)),
         };
-        let icon = |i: Option<usize>, c: Click| -> Option<Act> { let k: Key = Self::hidden(st).get(i?)?.i.key; Some(Act::Tray(k, c)) };
+        let key = |i: Option<usize>| -> Option<Key> { Some(Self::hidden(st).get(i?)?.i.key) };
+        let icon = |i: Option<usize>, c: Click| Some(Act::Tray(key(i)?, c));
         match (e.msg, &self.body) {
             (WM_MOUSEMOVE, _) => { self.set(at); None }
             (WM_MOUSELEAVE, _) => { self.set(None); None }
-            (WM_LBUTTONUP, Body::Icons) => icon(at, Click::Left),
-            (WM_LBUTTONDBLCLK, Body::Icons) => icon(at, Click::Double),
+            (WM_LBUTTONUP, Body::Icons) => self.clicks.release(key(at)).map(|(k, t)| Act::Tray(k, if t == Tap::Twice { Click::Double } else { Click::Left })),
+            (WM_LBUTTONDBLCLK, Body::Icons) => { self.clicks.double_press(key(at)); None }
             (WM_RBUTTONUP, Body::Icons) => icon(at, Click::Right),
             (WM_LBUTTONUP, Body::List(_)) => self.run(at),
             (WM_KEYDOWN, _) => match VIRTUAL_KEY(e.w as u16) {

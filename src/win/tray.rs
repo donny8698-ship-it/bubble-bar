@@ -7,7 +7,7 @@ use windows::{Win32::{Foundation::*, System::{DataExchange::COPYDATASTRUCT, Libr
 
 pub type Key = (u32, u32, u128);
 #[derive(Clone)]
-pub struct Icon { pub key: Key, pub hwnd: u32, pub uid: u32, pub callback: u32, pub version: u32, pub tip: String, pub hidden: bool, pub exe: String, pub order: u32, pub image: Option<Image>, pub image_no: u32 }
+pub struct Icon { pub key: Key, pub hwnd: u32, pub uid: u32, pub callback: u32, pub version: u32, pub tip: String, pub hidden: bool, pub exe: String, pub order: u32, pub image: Option<Image>, pub image_no: u32, placed: bool }
 
 struct Host { icons: BTreeMap<Key, Icon>, send: Sender<Vec<Icon>>, wake: Wake, next: u32, dirty: bool }
 thread_local! { static REAL: std::cell::Cell<isize> = const { std::cell::Cell::new(0) }; }
@@ -61,9 +61,8 @@ extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
             WM_COPYDATA => {
                 let Some(c) = (l.0 as *const COPYDATASTRUCT).as_ref() else { return LRESULT(0) };
                 let answer = forward(m, w, l);
-                if c.dwData == 1 && !c.lpData.is_null() {
-                    note(std::slice::from_raw_parts(c.lpData.cast(), c.cbData as usize));
-                }
+                if c.dwData == 1 && !c.lpData.is_null()
+                    && let Some(ours) = note(std::slice::from_raw_parts(c.lpData.cast(), c.cbData as usize)) { return LRESULT(ours as isize) }
                 answer
             }
             WM_TIMER => {
@@ -96,20 +95,23 @@ unsafe fn forward(m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
 /// Explorer's own volume, network and battery icons; the bar draws those itself.
 fn is_systems(guid: u128) -> bool { matches!(guid as u32, 0x7820AE73..=0x7820AE75) && guid >> 32 == 0x9C5B_7DB6_1CE4_C182_4229_23E3 }
 
-fn note(b: &[u8]) {
-    let Some(r) = trayproto::decode(b) else { return };
+/// Takes in one request. Explorer still has the icons from before we started, so for one that has not
+/// been added to us yet we answer as a new taskbar would: no to a change, then yes when it is added.
+/// Programs that hear Explorer's answers instead never say where their clicks go, or in which form.
+fn note(b: &[u8]) -> Option<bool> {
+    let r = trayproto::decode(b)?;
     HOST.with_borrow_mut(|h| {
-        let Some(h) = h else { return };
+        let h = h.as_mut()?;
         let k = r.key();
-        if is_systems(k.2) { return }
-        if r.verb == Verb::Delete { h.dirty |= h.icons.remove(&k).is_some(); return }
-        if !matches!(r.verb, Verb::Add | Verb::Modify | Verb::Version) { return }
+        if is_systems(k.2) { return None }
+        if r.verb == Verb::Delete { h.dirty |= h.icons.remove(&k).is_some(); return None }
+        if !matches!(r.verb, Verb::Add | Verb::Modify | Verb::Version) { return None }
         let added = !h.icons.contains_key(&k);
         if added {
-            if r.verb == Verb::Version { return }
+            if r.verb == Verb::Version { return None }
             h.next += 1;
             let exe = exe_of(pid_of(hwnd(r.hwnd as isize))).unwrap_or_default();
-            h.icons.insert(k, Icon { key: k, hwnd: r.hwnd, uid: r.uid, callback: 0, version: 0, tip: String::new(), hidden: false, exe, order: h.next, image: None, image_no: 0 });
+            h.icons.insert(k, Icon { key: k, hwnd: r.hwnd, uid: r.uid, callback: 0, version: 0, tip: String::new(), hidden: false, exe, order: h.next, image: None, image_no: 0, placed: false });
         }
         let i = h.icons.get_mut(&k).unwrap();
         let before = (i.image_no, i.hidden, i.tip.clone(), i.callback, i.version, i.uid, i.hwnd);
@@ -126,7 +128,10 @@ fn note(b: &[u8]) {
         }
         let after = (i.image_no, i.hidden, i.tip.clone(), i.callback, i.version, i.uid, i.hwnd);
         h.dirty |= added || before != after;
-    });
+        if i.placed { return None }
+        i.placed = r.verb == Verb::Add;
+        Some(i.placed)
+    })
 }
 
 /// Drops icons whose program has gone, and tells the bar at most twice a second.
@@ -171,6 +176,25 @@ pub fn click(i: &Icon, c: Click, x: i32, y: i32) {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+    fn say(verb: u32) -> Option<bool> {
+        let mut b = vec![0u8; 8 + 956];
+        for (o, v) in [(0, 0x3475_3423), (4, verb), (8, 956), (12, 0x1234), (16, 7), (20, 1), (24, 0x8001), (8 + 800, 4)] { b[o..o + 4].copy_from_slice(&u32::to_le_bytes(v)) }
+        note(&b)
+    }
+    #[test]
+    fn a_program_hears_what_a_new_taskbar_would_say() {
+        let (send, _keep) = std::sync::mpsc::channel();
+        HOST.set(Some(Host { icons: BTreeMap::new(), send, wake: Wake(0), next: 0, dirty: false }));
+        let known = || HOST.with_borrow(|h| h.as_ref().unwrap().icons.get(&(0x1234, 7, 0)).map(|i| (i.version, i.callback)));
+        assert_eq!((say(1), say(1)), (Some(false), Some(false)), "a change to an icon never added");
+        assert_eq!(known(), Some((0, 0x8001)), "kept all the same, for programs that only ever send changes");
+        assert_eq!(say(0), Some(true), "now it is added");
+        assert_eq!((say(4), say(1), say(0)), (None, None, None), "from here on Explorer's own answer stands");
+        assert_eq!(known(), Some((4, 0x8001)));
+        assert_eq!((say(2), known()), (None, None));
+        assert_eq!((say(1), say(0)), (Some(false), Some(true)), "taken away and back again");
+    }
     #[test]
     fn system_icons_are_known() {
         // {7820AE73-23E3-4229-82C1-E41CB67D5B9C} as it lies in memory

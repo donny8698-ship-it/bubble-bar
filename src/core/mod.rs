@@ -1,5 +1,6 @@
 //! Logic with no Windows calls in it, so all of it can be tested anywhere.
 pub mod anim;
+pub mod clicks;
 pub mod edit;
 pub mod layout;
 pub mod names;
