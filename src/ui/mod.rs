@@ -170,7 +170,7 @@ pub enum Act {
     Open(String), OpenAdmin(String), RunBox, FindFiles(String), /** Shows a file in its folder. */ Reveal(String),
     /** Something from a file's menu. */ File(FileDo, String), /** The search box's menu. */ Field(Field), /** A menu over a panel: its lines, and where, in units from the screen's top left. */ MenuAt(Vec<menu::Item>, (f32, f32)),
     Pin(String), Unpin(String), StartPin(String), StartUnpin(String), Move(String, usize),
-    Window(isize), CloseWindow(isize), CloseApp(String),
+    Window(isize), CloseWindow(isize), CloseApp(String), /** Every window of a program, by its file name. */ CloseHeavy(String), View(gauges::View),
     Power(Power), Volume(f32), Mute, CloseMenu, Quit,
     /// The settings page: open it, close it, a change (and whether to keep it), whose usage Tide shows.
     /// Notifications: open the app, remove one or all, press something on a card. The calendar's month. Music.

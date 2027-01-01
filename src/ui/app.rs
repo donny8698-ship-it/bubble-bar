@@ -1,7 +1,7 @@
 //! Runs everything: collects news from the background threads, handles events one at a time,
 //! and draws only what has changed.
-use super::{bar::{Bar, Hit}, bubble::{Bubble, Kind}, cards::Cards, custom::Custom, find::Find, menu::*, preview::*, start::Start, state::*, *};
-use crate::{core::{prefs::Switch, tide::{Provider, Reading}}, win::{apps::{self, App as Program}, connect, files, keys, media, meters::{self, Meter}, notes::{self, Press}, shell, status::{self, Screen}, taskbar, tidefiles, tray, util::*, watch, windows as wins}};
+use super::{bar::{Bar, Hit}, bubble::{Bubble, Kind}, cards::Cards, custom::Custom, find::Find, gauges::View, menu::*, preview::*, start::Start, state::*, *};
+use crate::{core::{prefs::Switch, tide::{Provider, Reading}}, win::{apps::{self, App as Program}, connect, files, keys, media, meters::{self, Heavy, Meter}, notes::{self, Press}, shell, status::{self, Screen}, taskbar, tidefiles, tray, util::*, watch, windows as wins}};
 use std::{sync::atomic::Ordering::Relaxed, sync::mpsc::{Receiver, Sender, channel}, time::{Duration, Instant}};
 use windows::Win32::{Graphics::DirectComposition::DCompositionWaitForCompositorClock, System::{Com::*, Threading::*}};
 
@@ -18,7 +18,7 @@ pub struct Options {
 /// Milliseconds the pointer rests on a button before its preview or name shows.
 const REST: u32 = 200;
 
-enum News { Apps(Vec<Program>), Top(Vec<(String, u64)>), Tide([Option<Reading>; 3]), Net(status::Net) }
+enum News { Apps(Vec<Program>), Top(Vec<Heavy>), Tide([Option<Reading>; 3]), Net(status::Net) }
 
 struct App {
     opt: Options,
@@ -123,6 +123,7 @@ pub fn run(opt: Options) -> Result<()> {
     for b in &a.bars { b.glass.show(!b.away) }
     let r = a.live();
     if !a.opt.beside { taskbar::restore(); }
+    if let Some(t) = a.st.save_past() { let _ = t.join(); }
     r
 }
 
@@ -344,8 +345,9 @@ impl App {
                     self.start.warm(&self.st);
                     if let Some(f) = &mut self.find { f.refresh(&self.st) }
                 }
-                News::Top(t) => { self.st.top = t; self.fit_bubble() }
-                News::Tide(t) => { self.st.tide = t; self.fit_bubble() }
+                // the rows keep still under a pointer that is about to close one of them
+                News::Top(t) => if !self.bubble.as_ref().is_some_and(|b| b.closing()) { self.st.top = t; self.fit_bubble() }
+                News::Tide(t) => { self.st.set_tide(t); self.fit_bubble() }
                 News::Net(n) => self.st.net = n,
             }
         }
@@ -380,6 +382,7 @@ impl App {
             // the gauges are on the main screen only
             let new = see(&l) != see(&self.st.load);
             self.st.load = l;
+            if self.st.past.busy(now(), l.mem(), l.cpu) { self.st.save_past(); }
             if new {
                 if self.st.prefs.on(Switch::Pc) { for b in self.bars.iter_mut().filter(|b| b.screen.main) { b.dirty = true } }
                 if let Some(b) = self.bubble.as_mut().filter(|b| b.kind != Kind::Notes) { b.touch() }
@@ -424,7 +427,7 @@ impl App {
             if let Hit::App(id) = &hit && self.st.group(id).is_some_and(|g| !g.wins.is_empty()) { let id = id.clone(); self.open_preview(screen, &id, x); return }
             let words = b.words(&hit, &self.st);
             if words.is_empty() { return }
-            let bottom = screen.size().1 - FOOT - lift - 4.0;
+            let bottom = screen.size().1 - FOOT - lift - 4.0 - Bar::rise(&self.st, &hit);
             self.name(screen, &words, x, bottom)
         }
         if self.left.is_some_and(|t| t.elapsed().as_millis() >= 260) { self.left = None; self.preview = None }
@@ -433,7 +436,7 @@ impl App {
         self.tip = None;
         if self.preview.as_ref().is_some_and(|p| p.app == id) { return }
         let lift = self.lift();
-        if let Ok(Some(mut p)) = Preview::new(&self.st, screen, id, x, lift) { let _ = p.draw(&self.st); p.glass.show(true); self.preview = Some(p) }
+        if let Ok(Some(mut p)) = Preview::new(&self.st, screen, id, x, lift + Bar::rise(&self.st, &Hit::App(id.into()))) { let _ = p.draw(&self.st); p.glass.show(true); self.preview = Some(p) }
     }
 
     fn make_again(&mut self) -> Result<()> {
@@ -632,6 +635,11 @@ impl App {
         let s = self.bars[b].screen;
         (s, Place { x, bottom: s.size().1 - FOOT - self.lift() - 6.0 })
     }
+    /// Above a button, and clear of its icon when that has grown.
+    fn above(&self, b: usize, h: &Hit) -> (Screen, Place) {
+        let (s, p) = self.above_bar(b, self.bars[b].anchor(h));
+        (s, Place { bottom: p.bottom - Bar::rise(&self.st, h), ..p })
+    }
 
     fn act(&mut self, a: Act, bar: Option<usize>) {
         if self.bars.is_empty() { return }
@@ -696,7 +704,8 @@ impl App {
                 self.cards.drop(&key);
                 self.pressed.push(key);
             }
-            Act::Pick(p) => { self.st.choose(Some(p)); self.fit_bubble(); self.redraw() }
+            Act::Pick(p) => { if self.st.view == View::Pc { self.st.view = View::Short } self.st.choose(Some(p)); self.fit_bubble(); self.redraw() }
+            Act::View(v) => { self.st.view = v; self.fit_bubble() }
             Act::Panel(p) => { self.close(); let s = self.bars[here].screen; let _ = self.ask.send(shell::Ask::Open(p, s.all.left + 4, s.main)); }
             Act::App(id, how) => self.press_app(&id, how, here),
             Act::Tray(k, c) => {
@@ -710,13 +719,13 @@ impl App {
             }
             Act::HiddenIcons => {
                 if self.menu.take().is_some() || self.menu_closed.is_some_and(|t| t.elapsed().as_millis() < 250) { return }
-                let (s, p) = self.above_bar(here, self.bars[here].anchor(&Hit::Hidden));
+                let (s, p) = self.above(here, &Hit::Hidden);
                 self.open_menu(Body::Icons, s, p, false);
             }
             Act::MoreApps => {
                 let seen = self.bars[here].spots().iter().filter(|s| matches!(&s.1, Hit::App(a) if self.st.groups.iter().any(|g| g.id == *a))).count();
                 let v = self.st.groups.iter().skip(seen).map(|g| Item::Do { text: g.name.clone(), pic: Pic::App(g.id.clone(), g.exe.clone(), g.wins.first().map_or(0, |w| w.hwnd)), act: Act::App(g.id.clone(), How::Click) }).collect();
-                let (s, p) = self.above_bar(here, self.bars[here].anchor(&Hit::More));
+                let (s, p) = self.above(here, &Hit::More);
                 self.open_menu(Body::List(v), s, p, false);
             }
             Act::AppMenu(id, from_start) => {
@@ -727,7 +736,7 @@ impl App {
                     let s = self.parent().1;
                     self.act(Act::MenuAt(v, ((c.x - s.all.left) as f32 / s.scale, (c.y - s.all.top) as f32 / s.scale)), bar)
                 } else {
-                    let (s, p) = self.above_bar(here, self.bars[here].anchor(&Hit::App(id)));
+                    let (s, p) = self.above(here, &Hit::App(id));
                     self.open_menu(Body::List(v), s, p, false);
                 }
             }
@@ -769,6 +778,11 @@ impl App {
             Act::Window(h) => { self.close(); wins::show(h) }
             Act::CloseWindow(h) => wins::close(h),
             Act::CloseApp(id) => { self.close(); if let Some(g) = self.st.group(&id) { for w in &g.wins { wins::close(w.hwnd) } } }
+            Act::CloseHeavy(f) => {
+                for h in self.st.windows_of(&f) { wins::close(h) }
+                // look again once it has had time to end
+                self.top_due = Instant::now().checked_sub(Duration::from_millis(2500));
+            }
             Act::Volume(v) => { self.volume.nudge(v); self.st.volume = self.volume.get(); self.redraw() }
             Act::Mute => { self.volume.mute(); self.st.volume = self.volume.get(); self.redraw() }
             Act::Power(p) => { self.close(); power(p, self.opt.dry) }

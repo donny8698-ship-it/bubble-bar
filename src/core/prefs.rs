@@ -6,7 +6,7 @@ use serde_json::{Map, Value, json};
 pub enum Choice { Theme, Tint, Rings, Place, Feel }
 /// Anywhere between two ends.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum Level { Strength, Round, Gap, Icon }
+pub enum Level { Strength, Round, Gap, Icon, /** How much an icon grows when pointed at, in percent. */ Growth }
 /// On or off.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Switch { Search, Tasks, Pc, Tide, Weather, Date, Bell, Grow, Keys, Files, Notes }
@@ -20,11 +20,11 @@ const CHOICES: [(&str, &[&str], u8); 5] = [
     ("feel", &["Calm", "Water", "Jelly"], 1),
 ];
 /// Name in the file, lowest, highest, usual.
-const LEVELS: [(&str, f32, f32, f32); 4] = [("strength", 0.0, 1.0, 0.5), ("round", 6.0, 20.0, 20.0), ("gap", 2.0, 24.0, 10.0), ("icon", 20.0, 32.0, 28.0)];
+const LEVELS: [(&str, f32, f32, f32); 5] = [("strength", 0.0, 1.0, 0.5), ("round", 6.0, 20.0, 20.0), ("gap", 2.0, 24.0, 10.0), ("icon", 20.0, 32.0, 28.0), ("growth", 0.0, 120.0, 70.0)];
 const SWITCHES: [&str; 11] = ["search", "task_view", "pc", "tide", "weather", "date", "bell", "grow", "windows_key", "file_explorer", "notifications"];
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Prefs { choices: [u8; 5], levels: [f32; 4], on: [bool; 11] }
+pub struct Prefs { choices: [u8; 5], levels: [f32; 5], on: [bool; 11] }
 impl Default for Prefs {
     fn default() -> Self { Self { choices: CHOICES.map(|c| c.2), levels: LEVELS.map(|l| l.3), on: [true; 11] } }
 }
@@ -62,12 +62,13 @@ impl Prefs {
         let k = if k.is_finite() { k.clamp(0.0, 1.0) } else { 0.0 };
         let n = a + (b - a) * k;
         // sizes are whole; the usual place holds on a little, so it is easy to find again
-        let n = if b - a > 1.0 { n.round() } else { n };
+        let s = Self::step(l) * (b - a);
+        let n = if b - a > 1.0 { a + ((n - a) / s).round() * s } else { n };
         self.levels[l as usize] = if (n - usual).abs() < (b - a) * 0.02 { usual } else { n };
         self
     }
     /// The smallest step that changes something.
-    pub fn step(l: Level) -> f32 { let (_, a, b, _) = LEVELS[l as usize]; if b - a > 1.0 { 1.0 / (b - a) } else { 0.05 } }
+    pub fn step(l: Level) -> f32 { let (_, a, b, _) = LEVELS[l as usize]; if b - a > 50.0 { 5.0 / (b - a) } else if b - a > 1.0 { 1.0 / (b - a) } else { 0.05 } }
 
     pub fn on(&self, s: Switch) -> bool { self.on[s as usize] }
     pub fn flip(mut self, s: Switch) -> Self { self.on[s as usize] ^= true; self }
@@ -94,7 +95,7 @@ mod tests {
     }
     #[test]
     fn levels_stay_inside_and_every_step_counts() {
-        for l in [Level::Strength, Level::Round, Level::Gap, Level::Icon] {
+        for l in [Level::Strength, Level::Round, Level::Gap, Level::Icon, Level::Growth] {
             for k in [f32::NAN, f32::INFINITY, -3.0, 0.0, 0.5, 1.0, 9.0] { assert!((0.0..=1.0).contains(&Prefs::default().set_share(l, k).share(l))) }
             let mut p = Prefs::default().set_share(l, 0.0);
             while p.share(l) < 1.0 { let q = p.set_share(l, p.share(l) + Prefs::step(l)); assert!(q.share(l) > p.share(l), "{l:?} stuck at {}", p.share(l)); p = q }

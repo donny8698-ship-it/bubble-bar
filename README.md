@@ -18,7 +18,7 @@ Bubble Bar uses no internet connection itself, needs no administrator rights and
 | Search | Finds files, folders and apps by name as you type. Right-click a result for more. |
 | Task View, File Explorer | The ones you already have. |
 | Your apps | Opens or switches to an app. |
-| Two circles | How busy your PC is, and how much of your Claude, ChatGPT or Gemini limit is used. Click for full dials. |
+| Two circles | How busy your PC is, and how much of your Claude, ChatGPT or Gemini limit is used. Click for the tide chart. |
 | Weather | Weather, what is playing, a calendar and your usage. |
 | Tray | Your tray icons and language. Sound and network open Windows' own quick settings. |
 | Clock and bell | Your notifications. New ones arrive as glass cards. |
@@ -50,6 +50,12 @@ To bring it back by hand, run this in PowerShell:
 
 If that fails too, press Ctrl+Shift+Esc and restart Windows Explorer from Task Manager, or sign out and in again.
 
+## The tide chart
+
+Click the two circles. The chart shows how your 5-hour or weekly limit has filled up, and a dashed line estimates where it will be when the limit starts again. **This PC** shows memory and processor over the last day. Point at a line to read a figure. Below it you can close the apps that use the most memory; each one can still ask you to save.
+
+The chart starts empty, and its figures stay on your PC.
+
 ## Show your Claude, ChatGPT or Gemini limits
 
 Click the two circles, choose a company and press the blue button. You sign in to that company's own program, which has to be on your PC. Bubble Bar never reads or keeps your password or sign-in.
@@ -73,7 +79,7 @@ Right-click an empty part of the bar and choose **Bubble Bar settings**, or open
 | | |
 |---|---|
 | Glass | Dark, light or automatic; eight tints, one of them your Windows accent colour; how see-through it is; ring colours |
-| Shape | Left, centre or right; square to round corners; space between pills; icon size |
+| Shape | Left, centre or right; square to round corners; space between pills; icon size; how much an icon grows when you point at it |
 | Buttons | Show or hide Search, Task View, File Explorer, PC usage, AI limits (called Tide), weather, date and bell |
 | Behaviour | How bubbles move; whose limits are shown; growing icons; the Windows key; notifications; opening when you sign in to Windows |
 
@@ -94,7 +100,7 @@ Other Windows shortcuts work as before. While a program running as administrator
 
 **Notifications.** Windows asks once whether Bubble Bar may read them. If you allow it, Bubble Bar shows its own cards in place of Windows' pop-ups. A notification it cannot read appears as the usual Windows pop-up, and one you can type a reply into opens its app. To keep Windows' pop-ups, switch off **Bubble Bar shows notifications** in the settings.
 
-The file list and your settings are in `%USERPROFILE%\.bubble-bar`.
+The file list, your settings and the chart's figures are in `%USERPROFILE%\.bubble-bar`.
 
 ## Not there yet
 

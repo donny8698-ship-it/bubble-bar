@@ -81,6 +81,20 @@ pub fn when(unix: i64, now: i64) -> String {
     }
 }
 
+/// Marks for a line of time: whole hours `step` apart as "5 PM" or "17:00", days as "Mon", or as "4 Jan" when they are further apart.
+pub fn marks(from: i64, to: i64, step: i64) -> Vec<(i64, String)> {
+    // clocks differ from world time by quarters of an hour at the finest
+    let Some(first) = (0..=step * 4).map(|i| (from.div_euclid(900) + 1 + i) * 900).find(|t| { let l = local(*t); l.wMinute == 0 && l.wHour as i64 % step.min(24) == 0 }) else { return vec![] };
+    (0..).map(|i| first + i * step * 3600).take_while(|t| *t <= to).map(|t| {
+        // a little into the day, so that a change to summer time does not name the one before
+        let l = local(if step >= 24 { t + 7200 } else { t });
+        let day = |f: PCWSTR| text(|b| unsafe { GetDateFormatEx(PCWSTR::null(), ENUM_DATE_FORMATS_FLAGS(0), Some(&l), f, b, PCWSTR::null()) });
+        (t, match step { ..24 => { let s = text(|b| unsafe { GetTimeFormatEx(PCWSTR::null(), TIME_NOSECONDS, Some(&l), PCWSTR::null(), b) }); if s.contains([' ', '\u{202f}', '\u{a0}']) { s.replace(":00", "") } else { s } } 24 => day(w!("ddd")), _ => day(w!("d MMM")) })
+    }).collect()
+}
+/// "at 5:20 PM" today, "on Mon 5:20 PM" on another day.
+pub fn at(unix: i64, now: i64) -> String { format!("{} {}", if day(unix, now) == "Today" { "at" } else { "on" }, when(unix, now)) }
+
 /// The day something changed: "Today", "Yesterday", "12 Dec", or "12 Dec 24" for other years.
 pub fn day(unix: i64, now: i64) -> String {
     if unix <= 0 { return String::new() }

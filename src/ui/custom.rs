@@ -142,7 +142,9 @@ impl Custom {
                         let l = line(0);
                         label(l, "Position", "");
                         spots.extend(choice(l, Choice::Place, at(Ctl::Pick(Choice::Place, 0))));
-                        for (n, (name, note, v)) in [("Corners", "Square to round", Level::Round), ("Space between", "Close to far apart", Level::Gap), ("App icons", "Small to large", Level::Icon)].into_iter().enumerate() {
+                        let g = p.level(Level::Growth);
+                        let growth = if !p.on(Switch::Grow) { "Switched off in Behaviour".into() } else if g == 0.0 { "None".into() } else { format!("{g:.0}% larger") };
+                        for (n, (name, note, v)) in [("Corners", "Square to round", Level::Round), ("Space between", "Close to far apart", Level::Gap), ("App icons", "Small to large", Level::Icon), ("Growth when pointed at", &growth, Level::Growth)].into_iter().enumerate() {
                             let l = line(n + 1);
                             label(l, name, note);
                             spots.push(slider(d, t, right(l, 288.0, 32.0), v, at(Ctl::Slide(v)), dragged, hover));

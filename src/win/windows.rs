@@ -91,7 +91,7 @@ pub fn show(h: isize) {
     }
 }
 pub fn minimise(h: isize) { unsafe { let _ = ShowWindowAsync(hwnd(h), SW_MINIMIZE); } }
-pub fn close(h: isize) { unsafe { let _ = PostMessageW(Some(hwnd(h)), WM_SYSCOMMAND, WPARAM(SC_CLOSE as usize), LPARAM(0)); } }
+pub fn close(h: isize) { unsafe { let _ = AllowSetForegroundWindow(pid_of(hwnd(h))); let _ = PostMessageW(Some(hwnd(h)), WM_SYSCOMMAND, WPARAM(SC_CLOSE as usize), LPARAM(0)); } }
 
 fn cloaked(h: HWND) -> bool {
     let mut c = 0u32;

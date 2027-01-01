@@ -1,7 +1,7 @@
 //! The pills along the bottom of one screen.
 use super::{state::*, *};
 use crate::{
-    core::{anim::{Spring, track}, layout::{self, Part, Widths}, prefs::{Choice, Level, Switch}},
+    core::{anim::{Spring, track}, layout::{self, Part, Widths}, lens::{self, Spot}, prefs::{Choice, Level, Switch}},
     win::{glass::*, shell::Panel, status::*, tray::{Click, Key}},
 };
 use std::time::Instant;
@@ -14,6 +14,14 @@ pub struct Bar {
     pub glass: Glass,
     pub screen: Screen,
     hits: Vec<(Rect, Hit)>,
+    /// How far up each button reaches beyond the bar, in the same order.
+    tall: Vec<f32>,
+    /// Where the pointer is over the icons, how far they have grown for it, and the stretch of the bar they take up.
+    lens: (Option<f32>, Spring, (f32, f32)),
+    /// Left edge of the first app's place at rest.
+    first: f32,
+    /// Where icons stick out above the bar now.
+    out: Vec<Rect>,
     pub hover: Option<Hit>,
     press: Option<Press>,
     size: HashMap<Hit, Spring>,
@@ -21,6 +29,8 @@ pub struct Bar {
     slide: HashMap<Part, (Spring, Spring)>,
     /// The drop of light behind the launch buttons: where, and how bright.
     bead: (Spring, Spring),
+    /// Where the pointer was last over the icons.
+    glass_at: f32,
     pub focus: Option<usize>,
     pub open: Option<Hit>,
     pub dirty: bool,
@@ -29,42 +39,64 @@ pub struct Bar {
     pitch: f32,
 }
 
-/// Colours for processor, memory, drive, 5-hour and weekly, then the far ends of the processor's and the 5-hour dial;
-/// each for a dark and a light background.
-pub fn rings(n: usize) -> [[Color; 2]; 7] {
+/// Colours for processor, memory, drive, 5-hour and weekly, each for a dark and a light background.
+pub fn rings(n: usize) -> [[Color; 2]; 5] {
     let c = |d: (u8, u8, u8), l: (u8, u8, u8)| [Color(d.0, d.1, d.2, 1.0), Color(l.0, l.1, l.2, 1.0)];
     match n {
-        1 => [c((255, 122, 89), (214, 74, 38)), c((255, 110, 150), (206, 44, 98)), c((190, 140, 255), (128, 78, 214)), c((255, 150, 96), (208, 92, 32)), c((236, 104, 134), (188, 52, 90)), c((255, 196, 110), (190, 110, 10)), c((255, 210, 120), (178, 116, 16))],
-        2 => [c((92, 200, 255), (0, 118, 190)), c((64, 224, 208), (0, 140, 130)), c((120, 236, 160), (30, 140, 76)), c((84, 190, 255), (0, 110, 196)), c((74, 216, 196), (0, 136, 122)), c((110, 240, 214), (0, 140, 120)), c((130, 236, 255), (0, 128, 168))],
-        3 => { let g = |k: f32| [Color(255, 255, 255, k), Color(13, 15, 18, k)]; [g(0.95), g(0.72), g(0.52), g(0.95), g(0.62), g(0.95), g(0.95)] }
-        _ => [c((76, 176, 255), (10, 120, 214)), c((69, 217, 189), (11, 156, 131)), c((179, 155, 255), (122, 87, 224)), c((240, 144, 107), (207, 95, 55)), c((189, 138, 120), (168, 105, 77)), c((111, 240, 224), (11, 143, 134)), c((255, 192, 138), (179, 112, 31))],
+        1 => [c((255, 122, 89), (214, 74, 38)), c((255, 110, 150), (206, 44, 98)), c((190, 140, 255), (128, 78, 214)), c((255, 150, 96), (208, 92, 32)), c((236, 104, 134), (188, 52, 90))],
+        2 => [c((92, 200, 255), (0, 118, 190)), c((64, 224, 208), (0, 140, 130)), c((120, 236, 160), (30, 140, 76)), c((84, 190, 255), (0, 110, 196)), c((74, 216, 196), (0, 136, 122))],
+        3 => { let g = |k: f32| [Color(255, 255, 255, k), Color(13, 15, 18, k)]; [g(0.95), g(0.72), g(0.52), g(0.95), g(0.62)] }
+        _ => [c((76, 176, 255), (10, 120, 214)), c((69, 217, 189), (11, 156, 131)), c((179, 155, 255), (122, 87, 224)), c((240, 144, 107), (207, 95, 55)), c((189, 138, 120), (168, 105, 77))],
     }
 }
 const AMBER: [Color; 2] = [Color(255, 176, 46, 1.0), Color(194, 120, 0, 1.0)];
 /// A meter's colour: its own, or amber once it is nearly full.
 pub fn level_color(c: [Color; 2], v: f32, t: &Theme) -> Color { (if v >= 90.0 { AMBER } else { c })[!t.dark as usize] }
 
-const TOP: f32 = 2.0;
+/// Room above the bar for icons that have grown. Clicks there go to the windows behind, except on the icons.
+const RISE: f32 = 52.0;
+const TOP: f32 = RISE + 2.0;
 const H: f32 = layout::PILL;
 const PAD: f32 = 7.0;
 /// One launch button, and the space at each end of their pill.
 const LAUNCH: f32 = 44.0;
 const ENDS: f32 = 5.0;
 
+/// How much the icon pointed at grows, as a share of its size.
+fn grown(st: &State) -> f32 { if st.prefs.on(Switch::Grow) { st.prefs.level(Level::Growth) / 100.0 } else { 0.0 } }
+/// Cuts the window down to the bar and the icons that stick out above it, so that clicks beside them reach what is behind.
+fn reach(h: HWND, scale: f32, out: &[Rect]) {
+    unsafe {
+        let all = CreateRectRgn(0, (RISE * scale).round() as i32, 30000, 30000);
+        for r in out {
+            let one = CreateRectRgn((r.x * scale) as i32 - 1, (r.y * scale) as i32 - 1, ((r.x + r.w) * scale) as i32 + 2, 30000);
+            CombineRgn(Some(all), Some(all), Some(one), RGN_OR);
+            let _ = DeleteObject(one.into());
+        }
+        let _ = SetWindowRgn(h, Some(all), false);
+    }
+}
+
 impl Bar {
     pub fn new(st: &State, screen: Screen, lift: f32) -> Result<Self> {
         let (at, size) = Self::spot(&screen, lift);
         let glass = Glass::new(&st.g, BAR, w!("Bubble Bar"), at, size, screen.scale, WS_EX_NOACTIVATE)?;
-        Ok(Self { glass, screen, hits: vec![], hover: None, press: None, size: HashMap::new(), hop: None, slide: HashMap::new(), bead: (Spring::new(0.0, 3.6, 0.62), Spring::new(0.0, 4.0, 0.95)), focus: None, open: None, dirty: true, away: false, pitch: layout::PITCH })
+        reach(glass.hwnd, screen.scale, &[]);
+        Ok(Self { glass, screen, hits: vec![], tall: vec![], lens: (None, Spring::new(0.0, 2.4, 0.95), (0.0, 0.0)), first: 0.0, out: vec![], glass_at: 0.0, hover: None, press: None, size: HashMap::new(), hop: None, slide: HashMap::new(), bead: (Spring::new(0.0, 3.6, 0.62), Spring::new(0.0, 4.0, 0.95)), focus: None, open: None, dirty: true, away: false, pitch: layout::PITCH })
     }
     fn spot(s: &Screen, lift: f32) -> ((i32, i32), (f32, f32)) {
-        ((s.all.left, s.all.bottom - ((FOOT + lift) * s.scale).round() as i32), (s.size().0, FOOT))
+        ((s.all.left, s.all.bottom - ((RISE + FOOT + lift) * s.scale).round() as i32), (s.size().0, RISE + FOOT))
     }
     pub fn id(&self) -> isize { self.glass.hwnd.0 as isize }
 
     /// Centre of a button, in our units from the screen's left edge.
     pub fn anchor(&self, h: &Hit) -> f32 { self.hits.iter().find(|x| x.1 == *h).map_or(self.glass.w / 2.0, |x| x.0.mid().0) }
-    pub fn hit(&self, x: f32, y: f32) -> Option<&Hit> { self.hits.iter().find(|h| h.0.has(x, y)).map(|h| &h.1) }
+    pub fn hit(&self, x: f32, y: f32) -> Option<&Hit> { self.hits.iter().zip(&self.tall).find(|(h, up)| Rect::new(h.0.x, h.0.y - **up, h.0.w, h.0.h + **up).has(x, y)).map(|(h, _)| &h.1) }
+    /// How far the icons reach above the bar when pointed at; what opens over them keeps clear of it.
+    pub fn rise(st: &State, h: &Hit) -> f32 {
+        if !st.look.motion || !matches!(h, Hit::Start | Hit::Search | Hit::TaskView | Hit::App(_) | Hit::More) { return 0.0 }
+        let s = st.prefs.level(Level::Icon).max(24.0); (s * (1.0 + grown(st)) - s / 2.0 - H / 2.0 - 2.0).max(0.0)
+    }
     pub fn spots(&self) -> &[(Rect, Hit)] { &self.hits }
     pub fn hop(&mut self, id: &str) { self.hop = Some((id.into(), Instant::now())); self.dirty = true }
 
@@ -103,17 +135,53 @@ impl Bar {
             moving |= s.0.step(dt) & !s.0.land() | s.1.step(dt) & !s.1.land();
             pills.push((*p, Rect::new(s.0.pos, TOP, s.1.pos.max(H), H)));
         }
-        // buttons
-        self.hits.clear();
+        // the icons near the pointer grow, and their pills with them
+        let mut row = vec![];
         for (p, r) in &pills {
             match p {
-                Part::Launch => for (i, h) in launch.iter().enumerate() { self.hits.push((Rect::new(r.x + ENDS + i as f32 * LAUNCH, TOP, LAUNCH, H), h.clone())) },
+                Part::Launch => row.extend((0..launch.len()).map(|i| Spot { mid: r.x + ENDS + (i as f32 + 0.5) * LAUNCH, cell: LAUNCH, size: 24.0 })),
+                Part::Apps => {
+                    self.first = r.x + PAD;
+                    row.extend((0..l.apps + l.more as usize).map(|i| Spot { mid: r.x + PAD + (i as f32 + 0.5) * pitch, cell: pitch, size: if i < l.apps { icon } else { 16.0 } }));
+                }
+                _ => {}
+            }
+        }
+        // while an app is moved to another place the row keeps still
+        let drag = self.dragging();
+        let most = if st.look.motion { grown(st) } else { 0.0 };
+        self.lens.1.target = (self.lens.0.is_some() && !drag && most > 0.0) as u8 as f32;
+        if most == 0.0 { self.lens.1.snap(0.0) } else { moving |= self.lens.1.step(dt) }
+        let by = most * self.lens.1.pos.max(0.0);
+        let ends = (pills.first().map_or(0.0, |p| p.1.x), pills.last().map_or(0.0, |p| p.1.x + p.1.w));
+        let swell = lens::swell(&row, self.lens.0.unwrap_or(self.glass_at), by, ((ends.0 - 4.0).max(0.0), (self.glass.w - 4.0 - ends.1).max(0.0)));
+        if let Some(x) = self.lens.0 { self.glass_at = x }
+        let wide: Vec<f32> = row.iter().zip(&swell.size).map(|(s, k)| s.cell + s.size * (k - 1.0)).collect();
+        let up: Vec<f32> = row.iter().zip(&swell.size).map(|(s, k)| (s.size * k - s.size / 2.0 - H / 2.0).max(0.0)).collect();
+        let (few, many) = wide.split_at(launch.len());
+        let mut x = None;
+        for (p, r) in &mut pills {
+            // pills stay as far apart as they were
+            let at = match p { Part::Launch => r.x - swell.left, Part::Apps => x.map_or(r.x, |(was, now): (f32, f32)| now + r.x - was), _ => r.x + swell.right };
+            let more = match p { Part::Launch => few.iter().sum::<f32>() - LAUNCH * few.len() as f32, Part::Apps => many.iter().sum::<f32>() - pitch * many.len() as f32, _ => 0.0 };
+            x = Some((r.x + r.w, at + r.w + more));
+            *r = Rect::new(at, r.y, r.w + more, r.h);
+        }
+        self.lens.2 = (ends.0 - swell.left, pills.iter().filter(|p| matches!(p.0, Part::Launch | Part::Apps)).map(|p| p.1.x + p.1.w).fold(0.0, f32::max));
+        // buttons
+        self.hits.clear();
+        self.tall.clear();
+        for (p, r) in &pills {
+            match p {
+                Part::Launch => { let mut x = r.x + ENDS; for (h, w) in launch.iter().zip(few) { self.hits.push((Rect::new(x, TOP, *w, H), h.clone())); x += w } self.tall.extend(&up[..few.len()]) }
                 Part::Dash => self.hits.push((*r, Hit::Dash)),
                 Part::Weather => self.hits.push((*r, Hit::Weather)),
                 Part::Bell => self.hits.push((*r, Hit::Bell)),
                 Part::Apps => {
-                    for (i, a) in st.groups.iter().take(l.apps).enumerate() { self.hits.push((Rect::new(r.x + PAD + i as f32 * pitch, TOP, pitch, H), Hit::App(a.id.clone()))) }
-                    if l.more { self.hits.push((Rect::new(r.x + PAD + l.apps as f32 * pitch, TOP, pitch, H), Hit::More)) }
+                    let mut x = r.x + PAD;
+                    for (i, w) in many.iter().enumerate() { self.hits.push((Rect::new(x, TOP, *w, H), if i < l.apps { Hit::App(st.groups[i].id.clone()) } else { Hit::More })); x += w }
+                    self.tall.resize(self.hits.len() - many.len(), 0.0);
+                    self.tall.extend(&up[few.len()..]);
                 }
                 Part::Tray => {
                     let mut x = r.x + PAD;
@@ -125,14 +193,19 @@ impl Bar {
                 }
             }
         }
-        if main { self.hits.push((Rect::new(self.glass.w - 12.0, 0.0, 12.0, FOOT), Hit::Desktop)) }
+        if main { self.hits.push((Rect::new(self.glass.w - 12.0, RISE, 12.0, FOOT), Hit::Desktop)) }
+        self.tall.resize(self.hits.len(), 0.0);
+        // an icon that hops needs a little more
+        let hop = if self.hop.is_some() { 14.0 } else { 0.0 };
+        let out: Vec<Rect> = self.hits.iter().zip(&self.tall).filter(|(_, up)| **up > 0.0).map(|((r, _), up)| Rect::new(r.x, r.y - up - hop, r.w, 1.0)).collect();
+        if out != self.out { reach(self.glass.hwnd, self.glass.scale, &out); self.out = out }
 
         // icon sizes
         for (_, h) in &self.hits {
             let first = launch.contains(h);
             let want = if !matches!(h, Hit::App(_) | Hit::More) && !first || !st.look.motion { 1.0 }
                 else if self.press.as_ref().is_some_and(|p| p.hit == *h && !p.moved) { 0.9 }
-                else if self.hover.as_ref() == Some(h) && st.prefs.on(Switch::Grow) { if first { 1.14 } else { 1.2 } } else { 1.0 };
+                else { 1.0 };
             if let Some(s) = self.size.get_mut(h) { s.target = want; moving |= s.step(dt) }
             else if want != 1.0 { let mut s = Spring::new(1.0, 3.4, 0.5); s.target = want; moving |= s.step(dt); self.size.insert(h.clone(), s); }
         }
@@ -143,11 +216,12 @@ impl Bar {
         // the light slides to whichever launch button is pointed at, or open
         let lit = |h: &Option<Hit>| h.as_ref().and_then(|h| launch.iter().position(|l| l == h));
         let at = lit(&self.hover).or(lit(&self.open));
-        if let Some(i) = at { let x = i as f32 * LAUNCH; if self.bead.1.pos < 0.05 || !st.look.motion { self.bead.0.snap(x) } self.bead.0.target = x }
+        if let Some(i) = at { let x = i as f32; if self.bead.1.pos < 0.05 || !st.look.motion { self.bead.0.snap(x) } self.bead.0.target = x }
         self.bead.1.target = at.is_some() as u8 as f32;
         if !st.look.motion { let a = self.bead.1.target; self.bead.1.snap(a) }
         moving |= self.bead.0.step(dt) & !self.bead.0.land() | self.bead.1.step(dt);
-        let bead = (self.bead.0.pos, self.bead.1.pos.clamp(0.0, 1.0));
+        // between two buttons it is part of the way from one to the next
+        let bead = { let (i, k) = (self.bead.0.pos.max(0.0) as usize, self.bead.0.pos.max(0.0).fract()); let at = |i: usize| self.hits[i.min(launch.len() - 1)].0; let (a, b) = (at(i), at(i + 1)); (a.x + (b.x - a.x) * k, a.w + (b.w - a.w) * k, self.bead.1.pos.clamp(0.0, 1.0)) };
 
         let shapes: Vec<Shape> = pills.iter().map(|p| Shape::new(p.1, rad, 1.0)).collect();
         self.glass.panes(g, &shapes)?;
@@ -155,17 +229,17 @@ impl Bar {
         let (gw, ink, dim) = (self.glass.w, t.ink, t.dim);
         self.glass.draw(g, |d| {
             for s in &shapes { d.shadow(*s, 5.0, 0.16); d.skin(*s, t) }
-            if bead.1 > 0.01 && let Some((_, r)) = pills.iter().find(|p| p.0 == Part::Launch) { drop_of_light(d, t, Rect::new(r.x + ENDS + bead.0, TOP + 3.0, LAUNCH, H - 6.0), rad - 3.0, bead.1) }
+            if bead.2 > 0.01 { drop_of_light(d, t, Rect::new(bead.0, TOP + 3.0, bead.1, H - 6.0), rad - 3.0, bead.2) }
             for (n, (r, h)) in hits.iter().enumerate() {
                 let (mx, my) = r.mid();
                 let lit = hover.as_ref() == Some(h) || open.as_ref() == Some(h);
                 if lit && !matches!(h, Hit::App(_) | Hit::Start | Hit::Search | Hit::TaskView | Hit::Desktop) { if r.w == H { d.fill(*r, rad, t.hover) } else { d.fill(Rect::new(r.x, r.y + 3.0, r.w, r.h - 6.0), (rad - 3.0).max(4.0), t.hover) } }
-                let k = size.get(h).map_or(1.0, |s| s.pos);
+                let k = size.get(h).map_or(1.0, |s| s.pos) * swell.size.get(n).copied().unwrap_or(1.0);
                 let boxed = |s: f32| Rect::new(mx - s / 2.0, my - s / 2.0, s, s);
                 match h {
-                    Hit::Start | Hit::Search | Hit::TaskView => d.group((mx, my), (k, k), (0.0, 0.0), 1.0, || launch_icon(d, h, mx - 12.0, my - 12.0)),
+                    Hit::Start | Hit::Search | Hit::TaskView => d.group((mx, my + 12.0), (k, k), (0.0, 0.0), 1.0, || launch_icon(d, h, mx - 12.0, my - 12.0)),
                     Hit::App(id) if id == EXPLORER && st.files_apart() => {
-                        d.group((mx, my), (k, k), (0.0, 0.0), 1.0, || launch_icon(d, h, mx - 12.0, my - 12.0));
+                        d.group((mx, my + 12.0), (k, k), (0.0, 0.0), 1.0, || launch_icon(d, h, mx - 12.0, my - 12.0));
                         let g = &st.files;
                         if st.is_front(g) { d.fill(Rect::new(mx - 8.0, r.y + r.h - 5.0, 16.0, 3.0), 1.5, t.accent) }
                         else if !g.wins.is_empty() { d.fill(Rect::new(mx - 2.0, r.y + r.h - 5.0, 4.0, 3.0), 1.5, dim) }
@@ -174,9 +248,9 @@ impl Bar {
                         d.icon("\u{EA8F}", *r, 16.0, ink);
                         if st.unread > 0 { d.dot(mx + 7.0, my - 7.0, 3.5, t.accent) }
                     }
-                    Hit::More => d.icon("\u{E712}", *r, 16.0, ink),
+                    Hit::More => d.group((mx, my + 8.0), (k, k), (0.0, 0.0), 1.0, || d.icon("\u{E712}", *r, 16.0, ink)),
                     Hit::Hidden => d.icon("\u{E70E}", *r, 12.0, ink),
-                    Hit::Desktop => if lit { d.fill(Rect::new(gw - 5.0, 12.0, 1.5, 24.0), 0.7, dim) },
+                    Hit::Desktop => if lit { d.fill(Rect::new(gw - 5.0, RISE + 12.0, 1.5, 24.0), 0.7, dim) },
                     Hit::App(id) => {
                         let Some(a) = st.group(id) else { continue };
                         let drag = press.as_ref().is_some_and(|p| p.hit == *h && p.moved);
@@ -186,7 +260,7 @@ impl Bar {
                             lift = track(&[(0.0, 0.0), (0.35, -11.0), (0.7, 0.0), (0.84, -3.0), (1.0, 0.0)], *at);
                             grow *= track(&[(0.0, 1.0), (0.35, 1.06), (0.7, 1.0)], *at);
                         }
-                        d.group((mx, my + 10.0), (grow, grow), (0.0, lift), if drag { 0.6 } else { 1.0 }, || match st.group_icon(a) {
+                        d.group((mx, my + icon / 2.0), (grow, grow), (0.0, lift), if drag { 0.6 } else { 1.0 }, || match st.group_icon(a) {
                             Some(b) => d.image(&b, boxed(icon), 1.0),
                             None => d.icon("\u{ECAA}", *r, 22.0, dim),
                         });
@@ -226,17 +300,20 @@ impl Bar {
                 if let Some(p) = &mut self.press {
                     if (x - p.x).abs() > 8.0 && matches!(&p.hit, Hit::App(a) if st.groups.iter().any(|g| g.id == *a)) { p.moved = true; self.dirty = true }
                     if p.moved && let Hit::App(id) = &p.hit {
-                        let first = self.hits.iter().find(|h| matches!(&h.1, Hit::App(a) if st.groups.iter().any(|g| g.id == *a)))?.0.x;
-                        let to = (((x - first) / self.pitch).floor().max(0.0) as usize).min(st.groups.len().saturating_sub(1));
+                        let to = (((x - self.first) / self.pitch).floor().max(0.0) as usize).min(st.groups.len().saturating_sub(1));
                         if st.groups.iter().position(|g| g.id == *id) != Some(to) { return Some(Act::Move(id.clone(), to)) }
                         return None;
                     }
                 }
                 self.focus = None;
-                self.point(self.hit(x, y).cloned());
+                let h = self.hit(x, y).cloned();
+                // also in the narrow places between the buttons, but not above the icons
+                let over = (h.is_some() || y >= RISE) && x >= self.lens.2.0 && x <= self.lens.2.1;
+                self.glass_to(over.then_some(x), st);
+                self.point(h);
                 None
             }
-            WM_MOUSELEAVE => { self.point(None); None }
+            WM_MOUSELEAVE => { self.glass_to(None, st); self.point(None); None }
             WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
                 let h = self.hit(x, y).cloned();
                 self.dirty = true;
@@ -275,6 +352,7 @@ impl Bar {
             _ => None,
         }
     }
+    fn glass_to(&mut self, x: Option<f32>, st: &State) { if x != self.lens.0 { self.lens.0 = x; if grown(st) > 0.0 { self.dirty = true } } }
     fn point(&mut self, h: Option<Hit>) { if h != self.hover { self.hover = h; self.dirty = true } }
     pub fn dragging(&self) -> bool { self.press.as_ref().is_some_and(|p| p.moved) }
 

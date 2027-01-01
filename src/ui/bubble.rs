@@ -1,4 +1,4 @@
-//! The water bubble that comes up from the bar: gauges, notifications, or widgets.
+//! The water bubble that comes up from the bar: the tide chart, notifications, or widgets.
 use super::{rail::{Pull, Rail}, bar::Hit, board, gauges, state::*, *};
 use crate::{core::{anim::{Spring, track}, prefs::Choice, tide::Provider}, win::{glass::*, status::*}};
 use std::time::Instant;
@@ -51,7 +51,11 @@ pub struct Bubble {
     spots: Vec<(Rect, String, Act)>,
     /// The contents as a picture, while the bubble changes size.
     held: Option<ID2D1Bitmap1>,
-    needles: (Spring, Spring),
+    /// Which chart is shown, and since when: its lines are drawn from left to right.
+    chart: ((Provider, gauges::View), Instant),
+    mouse: Option<(f32, f32)>,
+    /// A program with several windows, about to be closed.
+    sure: Option<String>,
     scroll: Spring,
     rail: Rail,
     /// The height that would show everything.
@@ -64,8 +68,8 @@ pub struct Bubble {
 const M: f32 = 36.0;
 /// Seconds until the bubble has settled. Its text can be read after about half of this.
 const OPEN: f32 = 0.34;
-/// Seconds the needles take to swing right round before they fall to their figures.
-const SWING: f32 = 0.33;
+/// Seconds the lines of the chart take to be drawn.
+const DRAWN: f32 = 0.55;
 
 impl Bubble {
     pub fn new(st: &State, screen: Screen, kind: Kind, from: Hit, anchor: f32, lift: f32) -> Result<Self> {
@@ -80,8 +84,7 @@ impl Bubble {
         let at = (screen.all.left + ((left - M) * k) as i32, screen.all.bottom - ((size.1 + lift) * k).round() as i32);
         let title = match kind { Kind::Gauges => w!("PC and Tide"), Kind::Notes => w!("Notifications"), Kind::Widgets => w!("Widgets") };
         let glass = Glass::new(&st.g, POP, title, at, size, k, WINDOW_EX_STYLE(0))?;
-        let needle = || Spring::new(0.0, 2.6, 0.72);
-        let b = Self { glass, kind, from, screen, anchor, left, size: (w, h), room, born: Instant::now(), ending: None, hover: None, focus: None, spots: vec![], held: None, needles: (needle(), needle()), scroll: Spring::new(0.0, 5.0, 0.95), rail: Rail::default(), full, month: 0, dirty: true };
+        let b = Self { glass, kind, from, screen, anchor, left, size: (w, h), room, born: Instant::now(), ending: None, hover: None, focus: None, spots: vec![], held: None, chart: ((st.provider(), st.view), Instant::now() + std::time::Duration::from_millis(140)), mouse: None, sure: None, scroll: Spring::new(0.0, 5.0, 0.95), rail: Rail::default(), full, month: 0, dirty: true };
         super::solid(b.glass.hwnd, k, Some(&[b.skin()]));
         Ok(b)
     }
@@ -141,31 +144,28 @@ impl Bubble {
 
         let mut moving = !calm && (self.ending.is_some() || age < OPEN * 1.3 + 0.1);
         if self.kind == Kind::Gauges {
-            let short = gauges::limits(st)[0].v.unwrap_or(0.0);
-            for (s, v) in [(&mut self.needles.0, st.load.cpu), (&mut self.needles.1, short)] {
-                if calm { s.snap(v) }
-                // like switching the ignition on: right round, then down to the real figure
-                else if age < SWING { let k = age / SWING; s.pos = 100.0 * k * k * (3.0 - 2.0 * k); s.target = v; s.vel = 0.0; moving = true }
-                else { s.target = v; moving |= s.step(dt) & !s.land() }
-            }
+            if self.chart.0 != (st.provider(), st.view) { self.chart = ((st.provider(), st.view), Instant::now()) }
+            // a program that has closed since needs no answer
+            if self.sure.as_ref().is_some_and(|f| !st.top.iter().any(|h| h.file == *f) || st.windows_of(f).len() < 2) { self.sure = None }
         }
+        let drawn = if calm { 1.0 } else { let k = (self.chart.1.elapsed().as_secs_f32() / DRAWN).min(1.0); moving |= k < 1.0 && self.kind == Kind::Gauges; 1.0 - (1.0 - k).powi(3) };
         if calm { let y = self.scroll.target; self.scroll.snap(y) } else { moving |= self.scroll.step(dt) & !self.scroll.land() }
 
         let drops = if calm { vec![] } else { self.drops(about, skin) };
         moving |= !drops.is_empty();
         let mut say = Say::default();
         let (hover, kind, month, focus) = (self.hover.as_ref(), self.kind, self.month, self.focus);
-        let (needles, scroll) = ((self.needles.0.pos, self.needles.1.pos), self.scroll.pos);
+        let (mouse, sure, scroll) = (self.mouse, self.sure.as_deref(), self.scroll.pos);
         let (rail, line) = (&self.rail, board::rail(skin, self.full));
         let contents = |d: &Pen, say: &mut Say| {
             match kind {
-                Kind::Gauges => gauges::large(d, st, skin, needles, hover, say),
+                Kind::Gauges => gauges::large(d, st, skin, gauges::Seen { drawn, mouse, sure }, hover, say),
                 Kind::Notes => { board::notes(d, st, skin, scroll, month, hover, say); rail.draw(d, t, line.0, line.1, scroll) }
                 Kind::Widgets => board::widgets(d, st, skin, month, hover, say),
             }
             if let Some((r, ..)) = focus.and_then(|f| say.spots.get(f)) { let r = r.grow(-1.0); d.edge(r, 15.0, 2.0, t.accent) }
         };
-        // the needles swing while the gauges open, so those are drawn afresh each time; their text is plain
+        // the lines are drawn while the chart opens, so it is drawn afresh each time; its text is plain
         let sizing = !calm && (sx != 1.0 || sy != 1.0 || inside < 1.0);
         if sizing && kind != Kind::Gauges { if self.held.is_none() { self.held = Some(self.glass.hold(&st.g, |d| contents(d, &mut say))?); self.spots = std::mem::take(&mut say.spots) } } else { self.held = None }
         let (held, size) = (self.held.as_ref(), (self.glass.w, self.glass.h));
@@ -225,10 +225,11 @@ impl Bubble {
         // later ones are drawn on top
         let hit = self.spots.iter().rfind(|s| s.0.has(x, y)).map(|s| s.2.clone());
         match e.msg {
-            WM_MOUSEMOVE => { if hit != self.hover { self.hover = hit; self.dirty = true }
+            WM_MOUSEMOVE => { if self.kind == Kind::Gauges { self.mouse = Some((x, y)); self.dirty = true }
+                if hit != self.hover { self.hover = hit; self.dirty = true }
                 if self.focus.take().is_some() { self.dirty = true } None }
-            WM_MOUSELEAVE => { self.hover = None; self.dirty = true; None }
-            WM_LBUTTONUP => hit,
+            WM_MOUSELEAVE => { (self.hover, self.mouse) = (None, None); self.dirty = true; None }
+            WM_LBUTTONUP => self.ask(hit, st),
             WM_MOUSEWHEEL => { self.roll((e.w >> 16) as i16 as f32 / -120.0 * 90.0); None }
             WM_KEYDOWN => {
                 let shift = unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0;
@@ -237,7 +238,7 @@ impl Bubble {
                 match VIRTUAL_KEY(e.w as u16) {
                     VK_ESCAPE => return Some(Act::CloseMenu),
                     VK_TAB if n > 0 => { self.focus = Some(match (self.focus, shift) { (None, false) => 0, (None, true) => n - 1, (Some(f), false) => (f + 1) % n, (Some(f), true) => (f + n - 1) % n }) }
-                    VK_RETURN | VK_SPACE => return self.focus.and_then(|f| self.spots.get(f)).map(|s| s.2.clone()),
+                    VK_RETURN | VK_SPACE => { let a = self.focus.and_then(|f| self.spots.get(f)).map(|s| s.2.clone()); return self.ask(a, st) }
                     k @ (VK_LEFT | VK_RIGHT) if self.kind == Kind::Gauges => { let i = st.provider() as usize + if k == VK_RIGHT { 1 } else { 2 }; return Some(Act::Pick(Provider::ALL[i % 3])) }
                     k @ (VK_LEFT | VK_RIGHT) => return Some(Act::Month(if k == VK_RIGHT { 1 } else { -1 })),
                     VK_DOWN => self.roll(60.0),
@@ -248,6 +249,15 @@ impl Bubble {
             }
             _ => None,
         }
+    }
+    /// Whether the pointer is on a button that closes a program.
+    pub fn closing(&self) -> bool { matches!(self.hover, Some(Act::CloseHeavy(_))) }
+    /// Closing several windows at once takes a second press.
+    fn ask(&mut self, a: Option<Act>, st: &State) -> Option<Act> {
+        let was = self.sure.take();
+        self.dirty = true;
+        if let Some(Act::CloseHeavy(f)) = &a && st.windows_of(f).len() > 1 && was.as_ref() != Some(f) { self.sure = Some(f.clone()); return None }
+        a
     }
     fn roll(&mut self, by: f32) {
         if self.kind != Kind::Notes { return }

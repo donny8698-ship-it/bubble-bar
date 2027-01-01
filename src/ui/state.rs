@@ -1,8 +1,8 @@
 //! Everything the windows show, kept in one place.
 use crate::{
     win::connect::Link,
-    core::{prefs::{Choice, Level, Prefs, Switch}, search, tide::{self, Provider, Reading}, tree::{self, Node}},
-    win::{apps::App, glass::*, icons::{self, Image}, media::Playing, meters::{self, Load}, notes::Note, recent, shell, status::*, tray, util::*, windows::Win},
+    core::{past::Past, prefs::{Choice, Level, Prefs, Switch}, search, tide::{self, Provider, Reading}, tree::{self, Node}},
+    win::{apps::App, glass::*, icons::{self, Image}, media::Playing, meters::{self, Heavy, Load}, notes::Note, recent, shell, status::*, tray, util::*, windows::Win},
 };
 use super::board;
 use serde_json::{Value, json};
@@ -100,7 +100,12 @@ pub struct State {
     pub front: isize,
     pub load: Load,
     pub cpu: (String, u32),
-    pub top: Vec<(String, u64)>,
+    pub top: Vec<Heavy>,
+    pub past: Past,
+    /// Which chart is open.
+    pub view: super::gauges::View,
+    /// False when the past readings could not be opened, so they must not be replaced.
+    keep_past: bool,
     pub tide: [Option<Reading>; 3],
     pub links: [Link; 3],
     pick: Option<Provider>,
@@ -140,6 +145,7 @@ fn load(f: &std::path::Path) -> (Value, bool) {
     (Value::Null, false)
 }
 
+fn past_file() -> std::path::PathBuf { data_dir().join("past.json") }
 pub fn settings_file() -> std::path::PathBuf { data_dir().join("settings.json") }
 
 impl State {
@@ -150,10 +156,11 @@ impl State {
         let pins = list("pins");
         let look = look();
         let prefs = Prefs::load(s.get("look"));
+        let (past, keep_past) = load(&past_file());
         Ok(Self {
             g: Gfx::new()?, theme: theme(look, &prefs), look, prefs, images: Images::new(wake), groups: vec![], files: explorer("File Explorer"), notes: vec![], notes_ok: None, unread: 0, media: None, art: None, week: board::week(), order: pins.clone().unwrap_or_default(), fresh: pins.is_none(),
             start_pins: list("start_pins").unwrap_or_default(), pins: pins.unwrap_or_default(), wins: vec![], flashing: vec![], front: 0,
-            load: Load::default(), cpu: meters::processor(), top: vec![], tide: [None; 3], links: Default::default(),
+            load: Load::default(), cpu: meters::processor(), top: vec![], past: Past::load(&past, now()), view: Default::default(), keep_past, tide: [None; 3], links: Default::default(),
             pick: s.get("tide").and_then(Value::as_str).and_then(|k| Provider::ALL.into_iter().find(|p| p.key() == k)),
             tray: vec![], shell: Default::default(), clock: clock(), language: language(), volume: None, net: Net::Unknown, battery: battery(),
             apps: vec![], by_id: HashMap::new(), by_path: HashMap::new(), tree: vec![], used: vec![], keep, pin_files,
@@ -163,6 +170,22 @@ impl State {
         if !self.keep { return }
         let t = json!({"pins": self.pins, "start_pins": self.start_pins, "tide": self.pick.map(|p| p.key()), "look": self.prefs.save(), "pin_files": self.pin_files});
         let _ = write_whole(&settings_file(), &serde_json::to_string_pretty(&t).unwrap_or_default());
+    }
+    /// Writes the past readings to the disk, which can take a moment.
+    pub fn save_past(&self) -> Option<std::thread::JoinHandle<()>> {
+        let t = self.keep_past.then(|| self.past.save())?;
+        // one at a time: both would write the same new file
+        static TURN: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        Some(std::thread::spawn(move || { let _turn = TURN.lock(); let _ = write_whole(&past_file(), &t); }))
+    }
+    pub fn set_tide(&mut self, t: [Option<Reading>; 3]) {
+        for (p, r) in Provider::ALL.into_iter().zip(t) { if let Some(r) = r { self.past.read(p, r) } }
+        self.tide = t;
+    }
+    /// The open windows of a program, by its file name. File Explorer is not among them: it is Windows' own desktop.
+    pub fn windows_of(&self, file: &str) -> Vec<isize> {
+        if file == "explorer.exe" { return vec![] }
+        self.wins.iter().filter(|w| w.exe.rsplit('\\').next().is_some_and(|f| f.eq_ignore_ascii_case(file))).map(|w| w.hwnd).collect()
     }
     /// After the graphics card was reset: every picture has to be made again.
     pub fn renew(&mut self) -> windows::core::Result<()> {

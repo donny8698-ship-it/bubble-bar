@@ -36,8 +36,11 @@ impl Meter {
     }
 }
 
-/// `(name, bytes)`, largest first. Only worked out while the bubble is open.
-pub fn top_apps(n: usize) -> Vec<(String, u64)> {
+/// A program and the memory all of it uses. `file` is its file name in lower case.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Heavy { pub name: String, pub file: String, pub bytes: u64 }
+/// Largest first. Only worked out while the bubble is open.
+pub fn top_apps(n: usize) -> Vec<Heavy> {
     let mut ids = vec![0u32; 4096];
     let mut got = 0;
     unsafe { if EnumProcesses(ids.as_mut_ptr(), (ids.len() * 4) as u32, &mut got).is_err() { return vec![] } }
@@ -55,9 +58,9 @@ pub fn top_apps(n: usize) -> Vec<(String, u64)> {
             sum.entry(file.to_lowercase()).or_insert((0, exe)).0 += c.PrivateUsage as u64;
         }
     }
-    let mut v: Vec<_> = sum.into_values().collect();
-    v.sort_by_key(|x| std::cmp::Reverse(x.0));
-    v.into_iter().take(n).map(|(b, exe)| (nice_name(&exe), b)).collect()
+    let mut v: Vec<_> = sum.into_iter().collect();
+    v.sort_by_key(|x| std::cmp::Reverse(x.1.0));
+    v.into_iter().take(n).map(|(file, (bytes, exe))| Heavy { name: nice_name(&exe), file, bytes }).collect()
 }
 
 /// The program's own description, such as "Google Chrome", or its file name.

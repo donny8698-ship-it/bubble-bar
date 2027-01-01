@@ -446,6 +446,19 @@ impl Pen<'_> {
     pub fn dot(&self, x: f32, y: f32, r: f32, c: Color) { unsafe { self.c.FillEllipse(&D2D1_ELLIPSE { point: Vector2 { x, y }, radiusX: r, radiusY: r }, self.brush(c)) } }
     pub fn circle(&self, x: f32, y: f32, r: f32, w: f32, c: Color) { unsafe { self.c.DrawEllipse(&D2D1_ELLIPSE { point: Vector2 { x, y }, radiusX: r, radiusY: r }, self.brush(c), w, None) } }
     pub fn stroke(&self, a: (f32, f32), b: (f32, f32), w: f32, c: Color) { unsafe { self.c.DrawLine(Vector2 { x: a.0, y: a.1 }, Vector2 { x: b.0, y: b.1 }, self.brush(c), w, &self.g.round) } }
+    /// A line through several points.
+    pub fn trace(&self, p: &[(f32, f32)], w: f32, c: Color) {
+        unsafe {
+            let Ok(g) = self.g.factory.CreatePathGeometry() else { return };
+            let Ok(s) = g.Open() else { return };
+            let v: Vec<Vector2> = p.iter().map(|p| Vector2 { x: p.0, y: p.1 }).collect();
+            let Some((first, rest)) = v.split_first() else { return };
+            s.BeginFigure(*first, D2D1_FIGURE_BEGIN_HOLLOW);
+            s.AddLines(rest);
+            s.EndFigure(D2D1_FIGURE_END_OPEN);
+            if s.Close().is_ok() { self.c.DrawGeometry(&g, self.brush(c), w, &self.g.round) }
+        }
+    }
     /// A filled shape with straight sides.
     pub fn poly(&self, p: &[(f32, f32)], c: Color) {
         unsafe {
