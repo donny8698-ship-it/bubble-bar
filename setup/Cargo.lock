@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "bubble-bar"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "memchr",
  "serde_json",
@@ -15,7 +15,7 @@ dependencies = [
 
 [[package]]
 name = "bubblebar"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "bubble-bar",
  "windows",

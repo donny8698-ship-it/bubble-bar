@@ -2,7 +2,7 @@
 use crate::{
     win::connect::Link,
     core::{past::Past, prefs::{Choice, Level, Prefs, Switch}, search, tide::{self, Provider, Reading}, tree::{self, Node}},
-    win::{apps::App, glass::*, icons::{self, Image}, media::Playing, meters::{self, Heavy, Load}, notes::Note, recent, shell, status::*, tray, util::*, windows::Win},
+    win::{apps::App, glass::*, icons::{self, Image}, local::{self, Local}, meters::{self, Heavy, Load}, notes::Note, recent, shell, status::*, tray, util::*, windows::Win},
 };
 use super::board;
 use serde_json::{Value, json};
@@ -89,8 +89,8 @@ pub struct State {
     pub notes_ok: Option<bool>,
     /// Notifications that came since the list was last opened.
     pub unread: usize,
-    pub media: Option<Playing>,
-    pub art: Option<ID2D1Bitmap1>,
+    /// The chosen place and traditions, and what was loaded for them.
+    pub local: Local,
     pub week: board::Week,
     order: Vec<String>,
     pub pins: Vec<String>,
@@ -156,9 +156,10 @@ impl State {
         let pins = list("pins");
         let look = look();
         let prefs = Prefs::load(s.get("look"));
+        let local = Local::new(local::Choice::load(s.get("local")));
         let (past, keep_past) = load(&past_file());
         Ok(Self {
-            g: Gfx::new()?, theme: theme(look, &prefs), look, prefs, images: Images::new(wake), groups: vec![], files: explorer("File Explorer"), notes: vec![], notes_ok: None, unread: 0, media: None, art: None, week: board::week(), order: pins.clone().unwrap_or_default(), fresh: pins.is_none(),
+            g: Gfx::new()?, theme: theme(look, &prefs), look, prefs, images: Images::new(wake), groups: vec![], files: explorer("File Explorer"), notes: vec![], notes_ok: None, unread: 0, local, week: board::week(), order: pins.clone().unwrap_or_default(), fresh: pins.is_none(),
             start_pins: list("start_pins").unwrap_or_default(), pins: pins.unwrap_or_default(), wins: vec![], flashing: vec![], front: 0,
             load: Load::default(), cpu: meters::processor(), top: vec![], past: Past::load(&past, now()), view: Default::default(), keep_past, tide: [None; 3], links: Default::default(),
             pick: s.get("tide").and_then(Value::as_str).and_then(|k| Provider::ALL.into_iter().find(|p| p.key() == k)),
@@ -168,7 +169,7 @@ impl State {
     }
     pub fn save(&self) {
         if !self.keep { return }
-        let t = json!({"pins": self.pins, "start_pins": self.start_pins, "tide": self.pick.map(|p| p.key()), "look": self.prefs.save(), "pin_files": self.pin_files});
+        let t = json!({"pins": self.pins, "start_pins": self.start_pins, "tide": self.pick.map(|p| p.key()), "look": self.prefs.save(), "local": self.local.choice.save(), "pin_files": self.pin_files});
         let _ = write_whole(&settings_file(), &serde_json::to_string_pretty(&t).unwrap_or_default());
     }
     /// Writes the past readings to the disk, which can take a moment.
@@ -191,7 +192,6 @@ impl State {
     pub fn renew(&mut self) -> windows::core::Result<()> {
         self.g = Gfx::new()?;
         self.images.have.borrow_mut().clear();
-        self.art = None;
         for t in &mut self.tray { t.image = t.i.image.as_ref().and_then(|i| self.g.bitmap(i.w, i.h, &i.px).ok()) }
         Ok(())
     }

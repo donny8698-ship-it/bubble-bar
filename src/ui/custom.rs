@@ -1,13 +1,13 @@
 //! The settings page. Every change shows on the real bar straight away, so the bar is the preview.
-use super::{state::*, *};
+use super::{start::clipboard, state::*, *};
 use crate::{
-    core::{anim::Spring, prefs::{Choice, Level, Prefs, Switch}, tide::Provider},
-    win::{glass::*, signin, status::*},
+    core::{anim::Spring, edit::Edit, prefs::{Choice, Level, Prefs, Switch}, tide::Provider, tradition::Tradition},
+    win::{glass::*, local, signin, status::*},
 };
 use std::time::Instant;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-enum Ctl { Tab(usize), Close, Reset, Pick(Choice, usize), Source(usize), Slide(Level), Flip(Switch), SignIn }
+enum Ctl { Tab(usize), Close, Reset, Pick(Choice, usize), Source(usize), Slide(Level), Flip(Switch), SignIn, /** The box for a town or country, its two buttons, and what was found. */ Town, Seek, Forget, Found(usize), Follow(Tradition) }
 enum Drag { Level(Level), Window((i32, i32), (i32, i32)) }
 
 pub struct Custom {
@@ -21,6 +21,10 @@ pub struct Custom {
     drag: Option<Drag>,
     motion: HashMap<Ctl, Spring>,
     sign_in: bool,
+    /// The town being typed, and the one last looked for.
+    edit: Edit,
+    typing: Typing,
+    asked: Option<String>,
     /// What "Back to defaults" replaced, until something else is changed.
     before: Option<Prefs>,
     born: Instant,
@@ -32,7 +36,7 @@ const W: f32 = 520.0;
 const H: f32 = 488.0;
 const HEAD: f32 = 58.0;
 const ROW: f32 = 52.0;
-const TABS: [&str; 4] = ["Glass", "Shape", "Buttons", "Behaviour"];
+const TABS: [&str; 5] = ["Glass", "Shape", "Buttons", "Behaviour", "Local"];
 /// Colours mixed into the glass, in the order of the tint options. The first leaves it as it is.
 pub const TINTS: [(u8, u8, u8); 7] = [(120, 130, 145), (24, 104, 196), (10, 142, 138), (112, 74, 214), (206, 58, 116), (212, 92, 30), (74, 136, 60)];
 const BUTTONS: [(&str, Switch); 8] = [("Search", Switch::Search), ("Task View", Switch::Tasks), ("File Explorer", Switch::Files), ("PC usage", Switch::Pc), ("Tide", Switch::Tide), ("Weather", Switch::Weather), ("Date", Switch::Date), ("Bell", Switch::Bell)];
@@ -45,9 +49,14 @@ impl Custom {
         let at = (screen.all.left + (x * k) as i32, screen.all.top + (y * k) as i32);
         let glass = Glass::new(&st.g, POP, w!("Bubble Bar settings"), at, (W + 2.0 * M, H + 2.0 * M), k, WINDOW_EX_STYLE(0))?;
         super::solid(glass.hwnd, k, Some(&[Rect::new(M, M, W, H)]));
-        Ok(Self { glass, screen, tab: 0, spots: vec![], hover: None, press: None, focus: None, drag: None, motion: HashMap::new(), sign_in: signin::on(), before: None, born: Instant::now(), dirty: true })
+        Ok(Self { glass, screen, tab: 0, spots: vec![], hover: None, press: None, focus: None, drag: None, motion: HashMap::new(), sign_in: signin::on(), edit: Edit::default(), typing: Typing::default(), asked: None, before: None, born: Instant::now(), dirty: true })
     }
     pub fn id(&self) -> isize { self.glass.hwnd.0 as isize }
+    /// Opens the page for the local calendars.
+    pub fn local(&mut self) { self.tab = 4; self.dirty = true }
+    pub fn typing(&self) -> bool { self.tab == 4 && self.focus == Some(Ctl::Town) }
+    pub fn blinked(&self) -> bool { self.typing() && self.typing.blinked() }
+    pub fn next_blink(&self) -> u32 { self.typing.next_blink() }
 
     pub fn draw(&mut self, st: &State, dt: f32) -> Result<bool> {
         let t = &st.theme;
@@ -58,6 +67,8 @@ impl Custom {
         let skin = Shape::new(r, 26.0, e);
         self.glass.panes(&st.g, &[skin])?;
 
+        self.typing.drawn();
+        let caret = self.typing() && self.typing.lit();
         // everything that glides: sliders, switches and the lit option
         let mut moving = k < 1.0;
         let mut glide = |c: Ctl, to: f32| -> f32 {
@@ -77,6 +88,7 @@ impl Custom {
         };
         let (tab, hover, press, focus) = (self.tab, self.hover, self.press, self.focus);
         let undo = self.before.is_some();
+        let (edit, asked) = (&self.edit, &self.asked);
         let dragged = match self.drag { Some(Drag::Level(l)) => Some(l), _ => None };
         let mut spots: Vec<(Rect, Ctl)> = vec![];
         self.glass.draw(&st.g, |d| {
@@ -161,7 +173,7 @@ impl Custom {
                         }
                         d.text("Start, your apps, the tray and the time always stay.", Rect::new(M + 26.0, line(4).y, W - 52.0, 30.0), 12.5, false, t.dim, Align::Left);
                     }
-                    _ => {
+                    3 => {
                         let l = line(0);
                         label(l, "Bubbles move like", "");
                         spots.extend(choice(l, Choice::Feel, at(Ctl::Pick(Choice::Feel, 0))));
@@ -176,12 +188,70 @@ impl Custom {
                             spots.push((l, c));
                         }
                     }
+                    _ => {
+                        let c = &st.local.choice;
+                        let l = line(0);
+                        label(l, "Place", "A town, or a country");
+                        let f = right(l, 320.0, 34.0);
+                        d.fill(f, 17.0, if hover == Some(Ctl::Town) { t.hover } else { t.sheet });
+                        d.edge(f.grow(-0.5), 16.5, 1.0, t.line);
+                        let tr = Rect::new(f.x + 15.0, f.y, f.w - 52.0, f.h);
+                        let (words, on) = (edit.text(), focus == Some(Ctl::Town));
+                        let b = Rect::new(f.x + f.w - 33.0, f.y + 2.0, 30.0, 30.0);
+                        let (glyph, act) = if words.is_empty() && c.place.is_some() { ("\u{E711}", Ctl::Forget) } else { ("\u{E721}", Ctl::Seek) };
+                        if hover == Some(act) { d.fill(b, 15.0, t.hover) }
+                        d.icon(glyph, b, if act == Ctl::Seek { 13.0 } else { 10.0 }, t.ink);
+                        match &c.place {
+                            Some(p) if words.is_empty() && !on => d.text(&p.full(), tr, 13.0, false, t.ink, Align::Left),
+                            _ if words.is_empty() => { let ask = if c.place.is_some() { "Type another" } else { "Type a name, then Enter" }; d.text(ask, tr, 13.0, false, t.dim, Align::Left) }
+                            _ => {
+                                let cx = d.g.measure(&edit.before(), 13.0, false);
+                                let push = (cx - tr.w + 4.0).max(0.0);
+                                d.clipped(tr, || {
+                                    if edit.all { d.fill(Rect::new(tr.x - push, tr.y + 7.0, d.g.measure(&words, 13.0, false), 20.0), 3.0, t.accent.fade(0.45)) }
+                                    d.text(&words, Rect::new(tr.x - push, tr.y, 4000.0, tr.h), 13.0, false, t.ink, Align::Left);
+                                });
+                            }
+                        }
+                        if caret { let cx = d.g.measure(&edit.before(), 13.0, false).min(tr.w - 4.0); d.fill(Rect::new(tr.x + cx, tr.y + 8.0, 1.5, 18.0), 0.7, t.accent) }
+                        let l = line(1);
+                        label(l, "Traditions", &format!("Choose up to {}", ["none", "one", "two", "three", "four"][Tradition::MOST]));
+                        let full = c.traditions.len() >= Tradition::MOST;
+                        for (i, k) in Tradition::ALL.into_iter().enumerate() {
+                            let w = (l.w - 30.0) / 4.0;
+                            let b = Rect::new(l.x + (i % 4) as f32 * (w + 10.0), l.y + 50.0 + (i / 4) as f32 * 42.0, w, 34.0);
+                            let on = c.traditions.contains(&k);
+                            d.fill(b, 17.0, if on { t.accent.fade(0.34) } else if hover == Some(Ctl::Follow(k)) && !full { t.hover } else { t.sheet });
+                            d.edge(b.grow(-0.5), 16.5, 1.0, if on { t.accent.fade(0.8) } else { t.line });
+                            d.text(k.name(), b, 13.0, on, if on || !full { t.ink } else { t.dim.fade(0.6) }, Align::Center);
+                            spots.push((b, Ctl::Follow(k)));
+                        }
+                        let about = Rect::new(l.x, l.y + 142.0, l.w, 120.0);
+                        d.wrapped("Bubble Bar goes online only for what you choose here, and keeps a copy on this PC. Google sees which holiday calendars are loaded, Open-Meteo sees the town you look for, and jsDelivr sees that the Chinese almanac is loaded. Each of them also sees your internet address.\nTides are estimates, not for boating or safety. Dates that depend on the moon can differ by a day.", about, 12.0, t.dim);
+                        // what was found lies over the rest
+                        if let Some(q) = asked {
+                            let v = st.local.found.as_ref().filter(|x| x.0 == *q).map(|x| x.1.as_ref());
+                            let list: Vec<(String, Option<usize>)> = match v { None => vec![("Looking for it".into(), None)], Some(None) => vec![("No answer. Is this PC online?".into(), None)], Some(Some(v)) if v.is_empty() => vec![("Nothing found by that name".into(), None)], Some(Some(v)) => v.iter().enumerate().map(|(i, p)| (if p.town { p.full() } else { format!("{}, the whole country", p.name) }, Some(i))).collect() };
+                            let m = Rect::new(f.x, f.y + 40.0, f.w, list.len() as f32 * 34.0 + 10.0);
+                            d.fill(m, 17.0, if t.dark { Color(44, 48, 56, 1.0) } else { Color(250, 251, 253, 1.0) });
+                            d.edge(m.grow(-0.5), 16.5, 1.0, t.line);
+                            for (n, (name, i)) in list.iter().enumerate() {
+                                let b = Rect::new(m.x + 5.0, m.y + 5.0 + n as f32 * 34.0, m.w - 10.0, 34.0);
+                                if let Some(i) = i { if hover == Some(Ctl::Found(*i)) { d.fill(b, 13.0, t.hover) } spots.insert(*i, (b, Ctl::Found(*i))) }
+                                d.text(name, Rect::new(b.x + 11.0, b.y, b.w - 20.0, b.h), 13.0, false, if i.is_some() { t.ink } else { t.dim }, Align::Left);
+                            }
+                        }
+                        spots.extend([(b, act), (f, Ctl::Town)]);
+                    }
                 }
                 let y = M + H - 50.0;
-                let b = Rect::new(M + 22.0, y, 150.0, 34.0);
-                d.fill(b, 17.0, if press == Some(Ctl::Reset) { t.hover.fade(2.2) } else if hover == Some(Ctl::Reset) { t.hover.fade(1.7) } else { t.hover });
-                d.text(if undo { "Undo" } else { "Back to defaults" }, b, 13.0, false, t.ink, Align::Center);
-                spots.push((b, Ctl::Reset));
+                // it is about the look, so not on the page for the local calendars
+                if tab != 4 {
+                    let b = Rect::new(M + 22.0, y, 150.0, 34.0);
+                    d.fill(b, 17.0, if press == Some(Ctl::Reset) { t.hover.fade(2.2) } else if hover == Some(Ctl::Reset) { t.hover.fade(1.7) } else { t.hover });
+                    d.text(if undo { "Undo" } else { "Back to defaults" }, b, 13.0, false, t.ink, Align::Center);
+                    spots.push((b, Ctl::Reset));
+                }
                 spots.push((x, Ctl::Close));
                 if let Some((r, _)) = spots.iter().find(|s| Some(s.1) == focus) { let r = if matches!(focus, Some(Ctl::Flip(_) | Ctl::SignIn)) { Rect::new(r.x - 10.0, r.y + 5.0, r.w + 20.0, r.h - 10.0) } else { r.grow(1.0) }; d.edge(r, 15.0, 2.0, t.accent) }
             });
@@ -232,9 +302,22 @@ impl Custom {
             }
             // something else took the pointer: keep what was chosen so far
             WM_CAPTURECHANGED => { self.press = None; self.dirty = true; matches!(self.drag.take(), Some(Drag::Level(_))).then_some(Act::Prefs(st.prefs, true)) }
+            WM_CHAR if self.typing() => {
+                if e.w < 32 || e.w == 127 { return None }
+                let s = self.typing.letter(e.w as u16)?;
+                self.edit.insert(&s);
+                self.typed();
+                None
+            }
             WM_KEYDOWN => self.key(VIRTUAL_KEY(e.w as u16), st),
             _ => None,
         }
+    }
+    /// The text has changed, so what was found no longer belongs to it.
+    fn typed(&mut self) {
+        (self.asked, self.dirty) = (None, true);
+        self.typing.now();
+        if let Some(r) = self.spots.iter().find(|s| s.1 == Ctl::Town) { super::place_ime(self.glass.hwnd, self.glass.scale, r.0.x + 15.0, r.0.y + 8.0) }
     }
     fn slide(&mut self, l: Level, x: f32, st: &State, done: bool) -> Option<Act> {
         self.dirty = true;
@@ -259,13 +342,46 @@ impl Custom {
             // show what Windows has really stored, not what was asked for
             Ctl::SignIn => { signin::set(!self.sign_in); self.sign_in = signin::on(); None }
             Ctl::Slide(_) => None,
+            Ctl::Town => { self.focus = Some(c); self.typing.now(); None }
+            Ctl::Seek => {
+                let s = self.edit.text().trim().to_string();
+                self.focus = Some(Ctl::Town);
+                if s.is_empty() { return None }
+                self.asked = Some(s.clone());
+                Some(Act::FindPlace(s))
+            }
+            Ctl::Forget => Some(Act::Local(Box::new(local::Choice { place: None, ..st.local.choice.clone() }))),
+            Ctl::Found(i) => {
+                let p = st.local.found.as_ref()?.1.as_ref()?.get(i)?.clone();
+                (self.asked, self.focus) = (None, None);
+                self.edit.clear();
+                Some(Act::Local(Box::new(local::Choice { place: Some(p), ..st.local.choice.clone() })))
+            }
+            Ctl::Follow(t) => Some(Act::Local(Box::new(st.local.choice.clone().flip(t)))),
         }
     }
     fn key(&mut self, k: VIRTUAL_KEY, st: &State) -> Option<Act> {
         self.dirty = true;
-        let n = self.spots.len();
         let i = self.focus.and_then(|f| self.spots.iter().position(|s| s.1 == f));
         let back = unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0;
+        if self.typing() {
+            let ctrl = held().0;
+            self.typing.now();
+            match k {
+                VK_ESCAPE if self.asked.is_some() || !self.edit.is_empty() => { self.edit.clear(); self.typed(); return None }
+                // a second time takes the first one found
+                VK_RETURN => return self.run(if self.spots.iter().any(|s| s.1 == Ctl::Found(0)) { Ctl::Found(0) } else { Ctl::Seek }, st),
+                VK_LEFT => self.edit.left(ctrl), VK_RIGHT => self.edit.right(ctrl),
+                VK_HOME => self.edit.home(), VK_END => self.edit.end(),
+                VK_BACK => { self.edit.back(ctrl); self.typed() }
+                VK_DELETE => { self.edit.delete(); self.typed() }
+                VK_A if ctrl => self.edit.all = true,
+                VK_V if ctrl => if let Some(t) = clipboard() { self.edit.insert(t.lines().next().unwrap_or("")); self.typed() },
+                _ => {}
+            }
+            // the rest moves on to other things, or closes the page
+            if !matches!(k, VK_ESCAPE | VK_TAB | VK_UP | VK_DOWN) { return None }
+        }
         let by = match k {
             VK_ESCAPE => return Some(Act::CloseCustom),
             VK_TAB if back => -1,
@@ -279,6 +395,7 @@ impl Custom {
             VK_RETURN | VK_SPACE => return self.run(self.focus?, st),
             _ => return None,
         };
+        let n = self.spots.len();
         if n > 0 { self.focus = Some(self.spots[match i { Some(i) => (i as isize + by).rem_euclid(n as isize) as usize, None if by > 0 => 0, None => n - 1 }].1) }
         None
     }

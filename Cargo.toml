@@ -1,6 +1,6 @@
 [package]
 name = "bubble-bar"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2024"
 license = "MIT"
 description = "A glass taskbar, Windows 7 style Start menu and usage bubbles for Windows 11"
@@ -30,7 +30,7 @@ strip = false
 [dependencies.windows]
 version = "0.101"
 features = [
-  "Foundation_Numerics", "Networking_Connectivity", "Win32_Globalization", "Win32_UI_Input_Ime", "Win32_System_RemoteDesktop", "System", "UI_Composition", "UI_Composition_Desktop", "Graphics", "Graphics_Effects", "UI_Notifications", "UI_Notifications_Management", "ApplicationModel", "Foundation_Collections", "Media_Control", "Storage_Streams", "Win32_Graphics_Imaging", "Foundation", "Win32_System_WinRT_Graphics_Direct2D",
+  "Foundation_Numerics", "Globalization", "Networking_Connectivity", "Win32_Networking_WinHttp", "Win32_Globalization", "Win32_UI_Input_Ime", "Win32_System_RemoteDesktop", "System", "UI_Composition", "UI_Composition_Desktop", "Graphics", "Graphics_Effects", "UI_Notifications", "UI_Notifications_Management", "ApplicationModel", "Foundation_Collections", "Storage_Streams", "Win32_Graphics_Imaging", "Foundation", "Win32_System_WinRT_Graphics_Direct2D",
   "Win32_Foundation", "Win32_Graphics_Direct2D_Common", "Win32_Graphics_Direct3D", "Win32_Graphics_DirectComposition", "Win32_Graphics_Direct3D11", "Win32_Graphics_DirectWrite",
   "Win32_Graphics_Dxgi_Common", "Win32_Graphics_Dwm", "Win32_Graphics_Gdi", "Win32_Media_Audio_Endpoints", "Win32_System_Time",
   "Win32_Security", "Win32_Storage_FileSystem", "Win32_Storage_EnhancedStorage", "Win32_Storage_Packaging_Appx", "Win32_System_Com_StructuredStorage", "Win32_System_DataExchange", "Win32_System_LibraryLoader", "Win32_System_Memory", "Win32_System_Power",

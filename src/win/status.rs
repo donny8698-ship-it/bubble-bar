@@ -92,6 +92,25 @@ pub fn marks(from: i64, to: i64, step: i64) -> Vec<(i64, String)> {
         (t, match step { ..24 => { let s = text(|b| unsafe { GetTimeFormatEx(PCWSTR::null(), TIME_NOSECONDS, Some(&l), PCWSTR::null(), b) }); if s.contains([' ', '\u{202f}', '\u{a0}']) { s.replace(":00", "") } else { s } } 24 => day(w!("ddd")), _ => day(w!("d MMM")) })
     }).collect()
 }
+/// Minutes after midnight as the user's clock writes them: "7 PM", "7:15 PM" or "19:15".
+pub fn clock_at(minutes: u32) -> String {
+    let t = SYSTEMTIME { wYear: 2027, wMonth: 1, wDay: 1, wHour: (minutes / 60 % 24) as u16, wMinute: (minutes % 60) as u16, ..Default::default() };
+    let s = text(|b| unsafe { GetTimeFormatEx(PCWSTR::null(), TIME_NOSECONDS, Some(&t), PCWSTR::null(), b) });
+    if s.contains([' ', '\u{202f}', '\u{a0}']) { s.replace(":00", "") } else { s }
+}
+/// Seconds that clocks in a place are ahead of world time. The place is a name like "Asia/Tokyo"; empty is this PC's own.
+pub fn zone(name: &str, unix: i64) -> i64 {
+    let ahead = || -> Result<i64> {
+        let c = windows::Globalization::Calendar::new()?;
+        c.ChangeCalendarSystem(h!("GregorianCalendar"))?;
+        c.ChangeClock(h!("24HourClock"))?;
+        if !name.is_empty() { c.ChangeTimeZone(&HSTRING::from(name))? }
+        c.SetDateTime(windows::Foundation::DateTime { universal_time: (unix + 11_644_473_600) * 10_000_000 })?;
+        let day = crate::core::month::number(c.Year()?, c.Month()? as u32, c.Day()? as u32);
+        Ok(day * 86400 + c.Hour()? as i64 * 3600 + c.Minute()? as i64 * 60 - unix.div_euclid(60) * 60)
+    };
+    ahead().unwrap_or(0)
+}
 /// "at 5:20 PM" today, "on Mon 5:20 PM" on another day.
 pub fn at(unix: i64, now: i64) -> String { format!("{} {}", if day(unix, now) == "Today" { "at" } else { "on" }, when(unix, now)) }
 
@@ -168,6 +187,12 @@ pub fn look() -> Look {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn clocks_elsewhere() {
+        let winter = crate::core::month::number(2027, 1, 1) * 86400;
+        assert_eq!([zone("Asia/Kuala_Lumpur", winter), zone("Europe/London", winter), zone("Europe/London", winter + 190 * 86400), zone("America/New_York", winter), zone("Asia/Kolkata", winter)], [28800, 0, 3600, -18000, 19800]);
+        assert!(clock_at(19 * 60 + 15).contains(":15") && !clock_at(0).is_empty());
+    }
     #[test]
     fn reads_this_pc_without_failing() {
         let s = screens();

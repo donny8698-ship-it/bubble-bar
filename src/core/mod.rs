@@ -1,14 +1,24 @@
 //! Logic with no Windows calls in it, so all of it can be tested anywhere.
+pub mod almanac;
 pub mod anim;
+pub mod church;
 pub mod clicks;
 pub mod edit;
+pub mod hebrew;
+pub mod hijri;
+pub mod ical;
+pub mod indian;
 pub mod layout;
 pub mod lens;
 pub mod names;
+pub mod lunar;
 pub mod month;
 pub mod past;
 pub mod prefs;
 pub mod search;
+pub mod sky;
 pub mod tide;
+pub mod sea;
+pub mod tradition;
 pub mod trayproto;
 pub mod tree;

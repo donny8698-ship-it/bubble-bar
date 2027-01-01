@@ -9,7 +9,7 @@ Replace the look of the Windows 11 taskbar and Start menu without losing what th
 1. **Rebuild the buttons, open Windows' own panels.** Explorer keeps running and still owns the desktop, notifications, calendar and quick settings.
 2. **The Windows taskbar can always come back.** After quitting, a crash, a freeze or a forced end.
 3. **Never show a made-up number.** A usage figure that cannot be read is a dash.
-4. **No network, no sign-in details, no administrator rights, no code injected into other programs.**
+4. **No network unless someone chooses a place or traditions for the local calendars, no sign-in details, no administrator rights, no code injected into other programs.**
 5. **Draw only when something visible changes.**
 
 ## How it fits together

@@ -1,6 +1,6 @@
 //! What is in the notification bubble and the widgets bubble.
-use super::{bar::{level_color, rings}, bubble::Say, gauges::{self, fuel}, state::*, *};
-use crate::{core::{month, prefs::Choice}, win::{glass::*, media::Do, notes::Note, status::{month_name, today, week_days, when}, util::now}};
+use super::{almanac::{self, Seen}, bar::{level_color, rings}, bubble::Say, gauges::{self, fuel}, state::*, *};
+use crate::{core::{tradition::Tradition, month, prefs::Choice}, win::{glass::*, notes::Note, status::{month_name, today, week_days, when}, util::now}};
 
 pub const NOTES_W: f32 = 388.0;
 pub const WIDGETS_W: f32 = 612.0;
@@ -73,10 +73,12 @@ pub fn notes(d: &Pen, st: &State, r: Rect, scroll: f32, by: i32, hover: Option<&
         }
     });
     say.clip = None;
-    calendar(d, st, cal, 18.0, by, hover, say);
+    calendar(d, st, cal, 18.0, by, None, hover, say);
 }
 
-fn calendar(d: &Pen, st: &State, r: Rect, round: f32, by: i32, hover: Option<&Act>, say: &mut Say) {
+/// A month. With a day to show, every day can be picked, and has its date in the chosen calendar under it.
+#[allow(clippy::too_many_arguments)]
+fn calendar(d: &Pen, st: &State, r: Rect, round: f32, by: i32, seen: Option<Seen>, hover: Option<&Act>, say: &mut Say) {
     let t = &st.theme;
     let (y, m, day) = today();
     let (y, m) = month::moved(y, m, by);
@@ -88,14 +90,32 @@ fn calendar(d: &Pen, st: &State, r: Rect, round: f32, by: i32, hover: Option<&Ac
     say.round(d, t, Rect::new(r.x + r.w - 42.0, r.y + 9.0, 28.0, 26.0), "\u{E76C}", 10.0, "Month after", Act::Month(1), hover);
     let (first, names) = &st.week;
     let step = (r.w - 24.0) / 7.0;
-    let cell = |i: usize, row: f32| Rect::new(r.x + 12.0 + (i % 7) as f32 * step, r.y + 38.0 + row * 26.0, step, 26.0);
+    let tall = if seen.is_some() { 32.0 } else { 26.0 };
+    let cell = |i: usize, row: f32| Rect::new(r.x + 12.0 + (i % 7) as f32 * step, r.y + 38.0 + if row > 0.0 { 26.0 + (row - 1.0) * tall } else { 0.0 }, step, if row > 0.0 { tall } else { 26.0 });
+    let which = st.local.choice.tab();
+    // the Christian calendar has no days of its own to put under the numbers
+    let marks = which.is_some_and(|t| t != Tradition::Christian);
+    let feasts = which.map_or(&[][..], |t| st.local.feasts(t));
     for (i, n) in names.iter().enumerate() { d.text(n, cell(i, 0.0), 11.5, false, t.dim, Align::Center) }
     for (i, (n, own)) in month::grid(y, m, *first).into_iter().enumerate() {
         let c = cell(i, 1.0 + (i / 7) as f32);
         let now = own && by == 0 && n == day;
         let (cx, cy) = c.mid();
-        if now { d.dot(cx, cy, 12.5, t.accent) }
-        d.text(&n.to_string(), c, 12.5, now, if now { if t.dark { Color(4, 18, 31, 1.0) } else { Color(255, 255, 255, 1.0) } } else if own { t.ink } else { t.dim.fade(0.55) }, Align::Center);
+        let on = if t.dark { Color(4, 18, 31, 1.0) } else { Color(255, 255, 255, 1.0) };
+        let Some(seen) = seen.filter(|_| own) else {
+            if now { d.dot(cx, cy, 12.5, t.accent) }
+            d.text(&n.to_string(), c, 12.5, now, if now { on } else if own { t.ink } else { t.dim.fade(0.55) }, Align::Center);
+            continue
+        };
+        let k = month::number(y, m, n);
+        let feast = feasts.iter().chain(&st.local.country).any(|e| e.from <= k && k < e.to);
+        let act = Act::Day(k);
+        let b = Rect::new(cx - 17.0, c.y + 0.5, 34.0, tall - 1.0);
+        if now { d.fill(b, 11.0, t.accent) } else if hover == Some(&act) { d.fill(b, 11.0, t.hover) }
+        if seen.day() == k { d.edge(b.grow(0.5), 11.5, 1.5, if now { t.ink } else { t.accent }) }
+        d.text(&n.to_string(), if marks { Rect::new(c.x, c.y + 2.0, c.w, 16.0) } else { c }, 12.5, now || feast, if now { on } else if feast { almanac::gold(t) } else { t.ink }, Align::Center);
+        if let Some(w) = which { d.text(&st.local.mark(w, k), Rect::new(c.x - 4.0, c.y + 16.5, c.w + 8.0, 13.0), 9.5, false, if now { on } else { t.dim }, Align::Center) }
+        say.spot(b, &k.to_string(), act);
     }
 }
 /// Names of the days in the user's language, and the day the week starts on.
@@ -103,10 +123,15 @@ pub type Week = (u32, [String; 7]);
 pub fn week() -> Week { week_days() }
 
 const TOP: f32 = 140.0;
-const LOW: f32 = CAL + 10.0;
-pub const WIDGETS_H: f32 = PAD + TOP + 10.0 + LOW + PAD;
+/// How high the two rows of tiles are; more with something chosen for the local calendars.
+fn rows(st: &State) -> (f32, f32) { if st.local.choice.empty() { (TOP, CAL + 10.0) } else { (TOP + 10.0 + 208.0, 264.0) } }
+/// The same for the widgets, which scroll as a whole, in the margin at their right.
+pub fn widgets_rail(r: Rect, full: f32) -> (Rect, f32) { let h = r.h - 2.0 * PAD; (Rect::new(r.x, r.y + PAD, r.w, h), h + (full - r.h).max(0.0)) }
+pub fn widgets_height(st: &State) -> f32 { let (a, b) = rows(st); PAD + a + 10.0 + b + PAD }
 
-pub fn widgets(d: &Pen, st: &State, r: Rect, by: i32, hover: Option<&Act>, say: &mut Say) {
+#[allow(clippy::too_many_arguments)]
+pub fn widgets(d: &Pen, st: &State, r: Rect, by: i32, seen: Seen, hover: Option<&Act>, say: &mut Say) {
+    let (top, low) = rows(st);
     let t = &st.theme;
     let col = (r.w - 2.0 * PAD - 50.0) / 6.0;
     let tile = |c: usize, n: usize, y: f32, h: f32| { let q = Rect::new(r.x + PAD + c as f32 * (col + 10.0), r.y + y, n as f32 * col + (n - 1) as f32 * 10.0, h); d.fill(q, 20.0, t.sheet); q };
@@ -120,34 +145,21 @@ pub fn widgets(d: &Pen, st: &State, r: Rect, by: i32, hover: Option<&Act>, say: 
         d.text(&temp, Rect::new(q.x + 15.0, q.y + 36.0, q.w - 24.0, 56.0), 42.0, false, t.ink, Align::Left);
         d.text(&words, Rect::new(q.x + 16.0, q.y + 98.0, q.w - 32.0, 20.0), 13.0, false, t.ink, Align::Left);
     }
-    // what is playing
-    let q = tile(2, 4, PAD, TOP);
-    let art = Rect::new(q.x + 16.0, q.y + 18.0, TOP - 36.0, TOP - 36.0);
-    let x = art.x + art.w + 16.0;
-    let w = q.x + q.w - x - 14.0;
-    match &st.media {
-        Some(m) => {
-            match &st.art { Some(b) => d.picture(b, art, 14.0), None => { d.fill(art, 14.0, t.hover); d.icon("\u{E8D6}", art, 34.0, t.dim) } }
-            d.text("Now playing", Rect::new(x, q.y + 14.0, w, 18.0), 12.5, true, t.dim, Align::Left);
-            d.text(&m.title, Rect::new(x, q.y + 35.0, w, 22.0), 15.0, true, t.ink, Align::Left);
-            d.text(&m.artist, Rect::new(x, q.y + 56.0, w, 18.0), 12.5, false, t.dim, Align::Left);
-            for (i, (g, name, a, can)) in [("\u{E892}", "Previous", Do::Previous, m.previous), (if m.playing { "\u{E769}" } else { "\u{E768}" }, if m.playing { "Pause" } else { "Play" }, Do::Toggle, true), ("\u{E893}", "Next", Do::Next, m.next)].into_iter().enumerate() {
-                let b = Rect::new(x - 8.0 + i as f32 * 44.0, q.y + 86.0, 36.0, 36.0);
-                if can { say.round(d, t, b, g, 16.0, name, Act::Media(a), hover) } else { d.icon(g, b, 16.0, t.dim.fade(0.4)) }
-            }
-        }
-        None => { d.fill(art, 14.0, t.hover.fade(0.6)); d.icon("\u{E8D6}", art, 34.0, t.dim.fade(0.6)); d.text("Now playing", Rect::new(x, q.y + 14.0, w, 18.0), 12.5, true, t.dim, Align::Left); d.text("Nothing is playing", Rect::new(x, q.y + 38.0, w, 20.0), 14.0, false, t.ink, Align::Left) }
-    }
+    // the chosen place and traditions
+    let q = tile(2, 4, PAD, top);
+    match st.local.choice.tab() { Some(t) => almanac::day(d, st, q, t, seen, hover, say), None => almanac::invite(d, st, q, hover, say) }
+    let chosen = !st.local.choice.empty();
+    if chosen { almanac::place(d, st, tile(0, 2, PAD + TOP + 10.0, top - TOP - 10.0), seen, hover, say) }
     // the month, and everything the bar measures
-    let y = PAD + TOP + 10.0;
-    calendar(d, st, Rect::new(r.x + PAD, r.y + y, 3.0 * col + 20.0, LOW), 20.0, by, hover, say);
-    let q = tile(3, 3, y, LOW);
+    let y = PAD + top + 10.0;
+    calendar(d, st, Rect::new(r.x + PAD, r.y + y, 3.0 * col + 20.0, low), 20.0, by, chosen.then_some(seen), hover, say);
+    let q = tile(3, 3, y, low);
     let two = rings(st.prefs.choice(Choice::Rings));
     let p = st.provider();
     let [a, b] = gauges::limits(st);
     let l = &st.load;
     for (i, (name, v, k)) in [("Processor".to_string(), (Some(l.cpu), 1.0), 0), ("Memory".into(), (Some(l.mem()), 1.0), 1), ("Drive C:".into(), (Some(l.disk()), 1.0), 2), (format!("{} {}", p.name(), a.name.to_lowercase()), (a.v, a.fade), 3), (format!("{} {}", p.name(), b.name.to_lowercase()), (b.v, b.fade), 3)].into_iter().enumerate() {
-        fuel(d, t, Rect::new(q.x + 16.0, q.y + 17.0 + i as f32 * 42.0, q.w - 32.0, 30.0), &name, v.0, level_color(two[k], v.0.unwrap_or(0.0), t).fade(v.1), "");
+        fuel(d, t, Rect::new(q.x + 16.0, q.y + 17.0 + i as f32 * (low - 24.0) / 5.0, q.w - 32.0, 30.0), &name, v.0, level_color(two[k], v.0.unwrap_or(0.0), t).fade(v.1), "");
     }
 }
 

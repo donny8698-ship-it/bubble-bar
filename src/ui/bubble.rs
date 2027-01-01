@@ -1,5 +1,5 @@
 //! The water bubble that comes up from the bar: the tide chart, notifications, or widgets.
-use super::{rail::{Pull, Rail}, bar::Hit, board, gauges, state::*, *};
+use super::{almanac::Seen, rail::{Pull, Rail}, bar::Hit, board, gauges, state::*, *};
 use crate::{core::{anim::{Spring, track}, prefs::Choice, tide::Provider}, win::{glass::*, status::*}};
 use std::time::Instant;
 use windows::Win32::Graphics::Direct2D::ID2D1Bitmap1;
@@ -62,6 +62,8 @@ pub struct Bubble {
     full: f32,
     /// Months away from this one that the calendar shows.
     pub month: i32,
+    /// The day that the local calendars tell about.
+    pub seen: Seen,
     pub dirty: bool,
 }
 
@@ -84,7 +86,7 @@ impl Bubble {
         let at = (screen.all.left + ((left - M) * k) as i32, screen.all.bottom - ((size.1 + lift) * k).round() as i32);
         let title = match kind { Kind::Gauges => w!("PC and Tide"), Kind::Notes => w!("Notifications"), Kind::Widgets => w!("Widgets") };
         let glass = Glass::new(&st.g, POP, title, at, size, k, WINDOW_EX_STYLE(0))?;
-        let b = Self { glass, kind, from, screen, anchor, left, size: (w, h), room, born: Instant::now(), ending: None, hover: None, focus: None, spots: vec![], held: None, chart: ((st.provider(), st.view), Instant::now() + std::time::Duration::from_millis(140)), mouse: None, sure: None, scroll: Spring::new(0.0, 5.0, 0.95), rail: Rail::default(), full, month: 0, dirty: true };
+        let b = Self { glass, kind, from, screen, anchor, left, size: (w, h), room, born: Instant::now(), ending: None, hover: None, focus: None, spots: vec![], held: None, chart: ((st.provider(), st.view), Instant::now() + std::time::Duration::from_millis(140)), mouse: None, sure: None, scroll: Spring::new(0.0, 5.0, 0.95), rail: Rail::default(), full, month: 0, seen: Seen::default(), dirty: true };
         super::solid(b.glass.hwnd, k, Some(&[b.skin()]));
         Ok(b)
     }
@@ -97,6 +99,8 @@ impl Bubble {
     pub fn touch(&mut self) { self.dirty = true; self.held = None }
     pub fn over(&self, calm: bool) -> bool { self.ending.is_some_and(|e| calm || e.elapsed().as_secs_f32() > 0.12) }
 
+    /// Where the line for scrolling is, and how long the whole is.
+    fn line(&self, r: Rect) -> (Rect, f32) { if self.kind == Kind::Widgets { board::widgets_rail(r, self.full) } else { board::rail(r, self.full) } }
     /// The contents can need more or less room after news arrives.
     pub fn fit(&mut self, st: &State, lift: f32) -> Result<()> {
         self.touch();
@@ -156,12 +160,13 @@ impl Bubble {
         let mut say = Say::default();
         let (hover, kind, month, focus) = (self.hover.as_ref(), self.kind, self.month, self.focus);
         let (mouse, sure, scroll) = (self.mouse, self.sure.as_deref(), self.scroll.pos);
-        let (rail, line) = (&self.rail, board::rail(skin, self.full));
+        let (rail, line, seen) = (&self.rail, self.line(skin), self.seen);
         let contents = |d: &Pen, say: &mut Say| {
             match kind {
                 Kind::Gauges => gauges::large(d, st, skin, gauges::Seen { drawn, mouse, sure }, hover, say),
                 Kind::Notes => { board::notes(d, st, skin, scroll, month, hover, say); rail.draw(d, t, line.0, line.1, scroll) }
-                Kind::Widgets => board::widgets(d, st, skin, month, hover, say),
+                // on a low screen it does not all fit, and scrolls
+                Kind::Widgets => { let room = skin.grow(-1.0); say.clip = Some(room); d.clipped(room, || board::widgets(d, st, Rect { y: skin.y - scroll, ..skin }, month, seen, hover, say)); say.clip = None; rail.draw(d, t, line.0, line.1, scroll) }
             }
             if let Some((r, ..)) = focus.and_then(|f| say.spots.get(f)) { let r = r.grow(-1.0); d.edge(r, 15.0, 2.0, t.accent) }
         };
@@ -213,9 +218,9 @@ impl Bubble {
     pub fn event(&mut self, e: &Ev, st: &State) -> Option<Act> {
         if self.ending() { return None }
         let (x, y) = e.at(self.glass.scale);
-        if self.kind == Kind::Notes {
+        if self.kind != Kind::Gauges {
             let lit = self.rail.lit();
-            let (l, long) = board::rail(self.skin(), self.full);
+            let (l, long) = self.line(self.skin());
             match self.rail.event(e, (x, y), l, long, self.scroll.pos) {
                 Pull::To(y, now) => { if now { self.scroll.snap(y) } else { self.scroll.target = y } self.hover = None; self.dirty = true; return None }
                 Pull::Kept => { self.hover = None; self.dirty = true; return None }
@@ -260,7 +265,7 @@ impl Bubble {
         a
     }
     fn roll(&mut self, by: f32) {
-        if self.kind != Kind::Notes { return }
+        if self.kind == Kind::Gauges { return }
         self.scroll.target = (self.scroll.target + by).clamp(0.0, (self.full - self.size.1).max(0.0));
         self.dirty = true;
     }
@@ -268,4 +273,4 @@ impl Bubble {
     pub fn settle(&mut self) { self.roll(0.0) }
 }
 
-fn height(st: &State, k: Kind) -> f32 { match k { Kind::Gauges => gauges::H, Kind::Notes => board::notes_height(st), Kind::Widgets => board::WIDGETS_H } }
+fn height(st: &State, k: Kind) -> f32 { match k { Kind::Gauges => gauges::H, Kind::Notes => board::notes_height(st), Kind::Widgets => board::widgets_height(st) } }

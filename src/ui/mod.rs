@@ -1,5 +1,6 @@
 //! What you see. Window messages are only queued here; `app` handles them one at a time,
 //! so nothing is ever drawn or changed half-way through something else.
+pub mod almanac;
 pub mod app;
 pub mod bar;
 pub mod board;
@@ -173,8 +174,12 @@ pub enum Act {
     Window(isize), CloseWindow(isize), CloseApp(String), /** Every window of a program, by its file name. */ CloseHeavy(String), View(gauges::View),
     Power(Power), Volume(f32), Mute, CloseMenu, Quit,
     /// The settings page: open it, close it, a change (and whether to keep it), whose usage Tide shows.
-    /// Notifications: open the app, remove one or all, press something on a card. The calendar's month. Music.
-    OpenNote(u32), Dismiss(u32), ClearNotes, Card(Vec<i32>, crate::win::notes::Press), Month(i32), Media(crate::win::media::Do),
+    /// Notifications: open the app, remove one or all, press something on a card. The calendar's month.
+    OpenNote(u32), Dismiss(u32), ClearNotes, Card(Vec<i32>, crate::win::notes::Press), Month(i32),
+    /// The local calendars: a day to show, by its number, one of the chosen traditions, and a long list in full or not.
+    Day(i64), Tradition(crate::core::tradition::Tradition), More(crate::core::tradition::Tone),
+    /// Their settings: open the page, a new choice, look for a town or country.
+    CustomLocal, Local(Box<crate::win::local::Choice>), FindPlace(String),
     Custom, CloseCustom, Prefs(crate::core::prefs::Prefs, bool), Source(Option<crate::core::tide::Provider>),
     /// Connecting an AI company's own program, and undoing it.
     Tide(crate::win::connect::Ask),

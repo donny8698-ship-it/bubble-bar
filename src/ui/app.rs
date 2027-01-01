@@ -1,7 +1,7 @@
 //! Runs everything: collects news from the background threads, handles events one at a time,
 //! and draws only what has changed.
 use super::{bar::{Bar, Hit}, bubble::{Bubble, Kind}, cards::Cards, custom::Custom, find::Find, gauges::View, menu::*, preview::*, start::Start, state::*, *};
-use crate::{core::{prefs::Switch, tide::{Provider, Reading}}, win::{apps::{self, App as Program}, connect, files, keys, media, meters::{self, Heavy, Meter}, notes::{self, Press}, shell, status::{self, Screen}, taskbar, tidefiles, tray, util::*, watch, windows as wins}};
+use crate::{core::{prefs::Switch, tide::{Provider, Reading}}, win::{apps::{self, App as Program}, connect, files, keys, local, meters::{self, Heavy, Meter}, notes::{self, Press}, shell, status::{self, Screen}, taskbar, tidefiles, tray, util::*, watch, windows as wins}};
 use std::{sync::atomic::Ordering::Relaxed, sync::mpsc::{Receiver, Sender, channel}, time::{Duration, Instant}};
 use windows::Win32::{Graphics::DirectComposition::DCompositionWaitForCompositorClock, System::{Com::*, Threading::*}};
 
@@ -53,8 +53,9 @@ struct App {
     /// When the list was last looked at.
     looked: i64,
     unseen: bool,
-    media: (Sender<media::Ask>, Receiver<media::News>),
-    watching: bool,
+    local: (Sender<local::Ask>, Receiver<local::News>),
+    /// When what is loaded for the local calendars was last looked at.
+    local_read: Instant,
     keys: Receiver<keys::Key>,
     news: Receiver<News>,
     tell: Sender<News>,
@@ -104,7 +105,7 @@ pub fn run(opt: Options) -> Result<()> {
     let bars = screens.iter().map(|s| Bar::new(&st, *s, lift)).collect::<Result<Vec<_>>>()?;
     let start = Start::new(&st, screens[0], lift)?;
     let cards = Cards::new(&st, screens[0], lift)?;
-    let (tm, media_rx) = channel();
+    let (tm, local_rx) = channel();
     let (tf, files_rx) = channel();
     let (tl, links_rx) = channel();
     if !opt.beside {
@@ -113,10 +114,11 @@ pub fn run(opt: Options) -> Result<()> {
     }
     let mut a = App {
         opt, st, bars, start, bubble: None, cards, live: vec![], pressed: vec![], listing: false, custom: None, find: None, files: (files::start(tf, wake), files_rx), links: (connect::start(tl, wake), links_rx), menu: None, preview: None, tip: None, meter, volume: Default::default(), rested: None, left: None, menu_closed: None,
-        windows, tray: tray_rx, shell: shell_rx, ask, notes: None, looked: now(), unseen: false, media: (media::start(tm, wake), media_rx), watching: false, keys: keys_rx, news, tell, wake, second: Instant::now(), apps_due: None, apps_read: Instant::now(), top_due: None, wants: None, rebuild: false, quit: false, frames: 0, slow: vec![], gaps: vec![], turns: 0, shown: (None, vec![]), spent: [Duration::ZERO; 3], parts: String::new(), places: String::new(),
+        windows, tray: tray_rx, shell: shell_rx, ask, notes: None, looked: now(), unseen: false, local: (local::start(tm, wake), local_rx), local_read: Instant::now(), keys: keys_rx, news, tell, wake, second: Instant::now(), apps_due: None, apps_read: Instant::now(), top_due: None, wants: None, rebuild: false, quit: false, frames: 0, slow: vec![], gaps: vec![], turns: 0, shown: (None, vec![]), spent: [Duration::ZERO; 3], parts: String::new(), places: String::new(),
     };
     keys::MENU.store(a.st.prefs.on(Switch::Keys), Relaxed);
     a.set_notes();
+    if !a.st.local.choice.empty() { a.read_local() }
     a.tick();
     a.draw(0.0)?;
     if !a.opt.beside { taskbar::hide(); }
@@ -232,6 +234,7 @@ impl App {
         let mut ms = 1000u32.saturating_sub(self.second.elapsed().as_millis() as u32).max(1);
         if self.start.open { ms = ms.min(self.start.next_blink()) }
         if let Some(f) = self.find.as_ref().filter(|f| f.open) { ms = ms.min(f.next_blink()) }
+        if let Some(c) = self.custom.as_ref().filter(|c| c.typing()) { ms = ms.min(c.next_blink()) }
         for (t, wait) in [(self.rested.as_ref().map(|r| r.2), REST), (self.left, 260)] { if let Some(t) = t { ms = ms.min((wait + 5).saturating_sub(t.elapsed().as_millis() as u32).max(1)) } }
         if let Some((_, _, t)) = self.wants { ms = ms.min(t.saturating_duration_since(Instant::now()).as_millis() as u32 + 1) }
         ms
@@ -248,6 +251,8 @@ impl App {
         self.wants = Some((h, n + 1, Instant::now() + Duration::from_millis(80)));
     }
 
+    /// Reads the saved copies for the local calendars, and loads what is old or missing.
+    fn read_local(&mut self) { self.local_read = Instant::now(); let _ = self.local.0.send(local::Ask::Load(self.st.local.choice.clone())); }
     fn redraw(&mut self) { for b in &mut self.bars { b.dirty = true } if let Some(b) = &mut self.bubble { b.touch() } }
 
     /// Starts or stops showing notifications ourselves, as the settings page says.
@@ -318,10 +323,13 @@ impl App {
             }
         }
         if self.unseen == notes::REVEAL.load(Relaxed) && self.notes.is_some() && self.st.notes_ok == Some(true) { self.unseen_popup() }
-        while let Ok((p, art)) = self.media.1.try_recv() {
-            self.st.media = p;
-            if let Some(a) = art { self.st.art = a.and_then(|i| self.st.g.bitmap(i.w, i.h, &i.px).ok()) }
-            self.fit_bubble();
+        while let Ok(n) = self.local.1.try_recv() {
+            match n {
+                // another choice may have been made since
+                local::News::Data(n) => { let (c, d) = *n; let own = &self.st.local.choice; if (&c.place, &c.traditions) == (&own.place, &own.traditions) { let own = own.clone(); self.st.local.set(own, d); self.fit_bubble() } }
+                local::News::Found(s, v) => self.st.local.found = Some((s, v)),
+            }
+            if let Some(c) = &mut self.custom { c.dirty = true }
         }
         while let Ok(h) = self.files.1.try_recv() {
             if self.opt.seconds.is_some() { println!("files: {} found, {} shown, {:.1} ms", h.total, h.list.len(), h.ms) }
@@ -393,6 +401,7 @@ impl App {
         let l = status::look();
         if self.st.set_look(l) { self.redraw(); self.start.dirty = true; if let Some(c) = &mut self.custom { c.dirty = true } }
         if !self.opt.beside && !taskbar::all_hidden() { taskbar::hide(); }
+        if !self.st.local.choice.empty() && self.local_read.elapsed() >= local::AGAIN { self.read_local() }
         if self.opt.seconds.is_some() { self.say_places() }
         self.unseen_popup();
         self.make_room();
@@ -451,7 +460,6 @@ impl App {
         self.start = Start::new(&self.st, screens[0], lift)?;
         self.cards = Cards::new(&self.st, screens[0], lift)?;
         self.set_cards();
-        self.watching = false;
         for b in &mut self.bars {
             b.away = away.contains(&(b.screen.all.left, b.screen.all.top)) || wins::full_screen(&b.screen.all);
             b.draw(&self.st, 0.0)?;
@@ -464,9 +472,7 @@ impl App {
     fn draw(&mut self, dt: f32) -> Result<bool> {
         let mut moving = false;
         let calm = !self.st.look.motion;
-        let bubble = self.bubble.as_ref().filter(|b| !b.ending()).map(|b| (b.from.clone(), b.screen(), b.kind));
-        let watch = bubble.as_ref().is_some_and(|b| b.2 == Kind::Widgets);
-        if watch != self.watching { self.watching = watch; let _ = self.media.0.send(media::Ask::Watch(watch)); }
+        let bubble = self.bubble.as_ref().filter(|b| !b.ending()).map(|b| (b.from.clone(), b.screen()));
         let start = self.start.open;
         let hidden = self.menu.as_ref().is_some_and(|m| matches!(m.body, Body::Icons));
         let find = self.find.as_ref().filter(|f| f.open).map(|f| f.screen());
@@ -488,7 +494,7 @@ impl App {
         lap("bubble");
         if self.cards.dirty { moving |= self.cards.draw(&self.st)? }
         lap("cards");
-        if let Some(c) = &mut self.custom && c.dirty { moving |= c.draw(&self.st, dt)? }
+        if let Some(c) = &mut self.custom && (c.dirty || c.blinked()) { moving |= c.draw(&self.st, dt)? }
         if let Some(b) = &mut self.menu && b.dirty { let m = b.draw(&self.st)?; b.dirty = m; moving |= m }
         if let Some(b) = &mut self.preview && b.dirty { let m = b.draw(&self.st)?; b.dirty = m; moving |= m }
         lap("the rest");
@@ -672,7 +678,7 @@ impl App {
                 match k {
                     Kind::Gauges => { self.find_top(); let _ = self.links.0.send(connect::Ask::Look); }
                     Kind::Notes => { self.tell_notes(notes::Ask::List); self.looked = now(); self.st.unread = 0; self.redraw() }
-                    Kind::Widgets => {}
+                    Kind::Widgets => { let l = &self.st.local; if !l.choice.empty() && !l.data.ready && !l.data.busy { self.read_local() } }
                 }
                 let (s, x) = (self.bars[here].screen, self.bars[here].anchor(&from));
                 let lift = self.lift();
@@ -688,7 +694,23 @@ impl App {
                 }
             }
             Act::Month(n) => if let Some(b) = &mut self.bubble { b.month = if n == 0 { 0 } else { (b.month + n).clamp(-1200, 1200) }; b.touch() },
-            Act::Media(d) => { let _ = self.media.0.send(media::Ask::Do(d)); }
+            Act::Day(n) => if let Some(b) = &mut self.bubble {
+                let ((y, m, _), (ty, tm, _)) = (crate::core::month::civil(n), status::today());
+                b.month = (y - ty) * 12 + m as i32 - tm as i32;
+                b.seen = super::almanac::Seen { day: (n != super::almanac::now_day()).then_some(n), ..b.seen };
+                b.touch()
+            },
+            Act::More(t) => if let Some(b) = &mut self.bubble { b.seen.full = b.seen.full.is_none().then_some(t); b.touch() },
+            Act::Tradition(t) => { self.st.local.choice.shown = Some(t); self.st.save(); if let Some(b) = &mut self.bubble { b.seen.full = None; b.touch() } }
+            Act::Local(c) => {
+                self.st.local.choose(*c);
+                self.st.save();
+                self.read_local();
+                self.fit_bubble();
+                if let Some(c) = &mut self.custom { c.dirty = true }
+            }
+            Act::FindPlace(s) => { self.st.local.found = None; let _ = self.local.0.send(local::Ask::Find(s)); }
+            Act::CustomLocal => { self.act(Act::Custom, Some(here)); if let Some(c) = &mut self.custom { c.local() } }
             Act::Dismiss(id) => { self.st.notes.retain(|n| n.id != id); self.fit_bubble(); self.tell_notes(notes::Ask::Remove(id)) }
             Act::ClearNotes => { self.st.notes.clear(); self.fit_bubble(); self.tell_notes(notes::Ask::Clear) }
             Act::OpenNote(id) => {

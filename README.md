@@ -8,7 +8,7 @@ Bubble Bar replaces the Windows 11 taskbar with a short row of glass pills, and 
 
 > **This is an early version.** It has been tested on one PC, at 100% scaling. It uses parts of Windows that Microsoft does not document, so a Windows update may break it. If that happens, see [Getting your taskbar back](#getting-your-taskbar-back).
 
-Bubble Bar uses no internet connection itself, needs no administrator rights and changes no Windows files. If you connect ChatGPT or Claude, that company's own program goes online to fetch your limits.
+Bubble Bar goes online only if you choose a place or traditions for the [local calendars](#local-calendars). It needs no administrator rights and changes no Windows files. If you connect ChatGPT or Claude, that company's own program goes online to fetch your limits.
 
 ## Along the bar, left to right
 
@@ -19,7 +19,7 @@ Bubble Bar uses no internet connection itself, needs no administrator rights and
 | Task View, File Explorer | The ones you already have. |
 | Your apps | Opens or switches to an app. |
 | Two circles | How busy your PC is, and how much of your Claude, ChatGPT or Gemini limit is used. Click for the tide chart. |
-| Weather | Weather, what is playing, a calendar and your usage. |
+| Weather | Weather, a calendar, your usage and, if you choose them, [local calendars](#local-calendars), holidays and the tide. |
 | Tray | Your tray icons and language. Sound and network open Windows' own quick settings. |
 | Clock and bell | Your notifications. New ones arrive as glass cards. |
 
@@ -82,6 +82,7 @@ Right-click an empty part of the bar and choose **Bubble Bar settings**, or open
 | Shape | Left, centre or right; square to round corners; space between pills; icon size; how much an icon grows when you point at it |
 | Buttons | Show or hide Search, Task View, File Explorer, PC usage, AI limits (called Tide), weather, date and bell |
 | Behaviour | How bubbles move; whose limits are shown; growing icons; the Windows key; notifications; opening when you sign in to Windows |
+| Local | Your place and traditions, for the local calendars |
 
 ## Keys
 
@@ -94,13 +95,27 @@ Right-click an empty part of the bar and choose **Bubble Bar settings**, or open
 
 Other Windows shortcuts work as before. While a program running as administrator is in front, the Windows key may open the Windows Start menu instead.
 
+## Local calendars
+
+Click the weather, then **Choose yours**. Pick a town or country and up to four traditions: Chinese, Islamic, Hebrew, Japanese, Hindu, Buddhist or Christian. Each shows today in its own calendar and what the day is good for or what to avoid where the tradition has such a custom. It also lists the next festivals. Choose Tomorrow or click any day in the month to see that day instead. Festivals and public holidays are in gold.
+
+With a town near the sea you also get high and low tide. They are estimates, **not for boating or safety**. Dates that depend on the moon can differ by a day from those announced where you live.
+
+Nothing is loaded until you choose, and a copy stays on your PC so it works without a connection. These see your internet address and what is asked for:
+
+| | What is asked for |
+|---|---|
+| Google Calendar | The public holiday and festival calendars for your choices |
+| [Open-Meteo](https://open-meteo.com/) | The town you look for, and the tide near it |
+| jsDelivr | The Chinese almanac, from [lunar-javascript](https://github.com/6tail/lunar-javascript). Bubble Bar reads its lists and never runs it. |
+
 ## What it keeps on your PC
 
 **File names, for Search.** Bubble Bar keeps a list of the names, folders and dates of the files on your drives, and updates it as they change. It never reads what is inside them for this, and the list stays on your PC. The first list takes a little while to build. Some of Windows' own folders and temporary files are left out. USB drives are listed only when Bubble Bar starts, so you can still remove them safely.
 
 **Notifications.** Windows asks once whether Bubble Bar may read them. If you allow it, Bubble Bar shows its own cards in place of Windows' pop-ups. A notification it cannot read appears as the usual Windows pop-up, and one you can type a reply into opens its app. To keep Windows' pop-ups, switch off **Bubble Bar shows notifications** in the settings.
 
-The file list, your settings and the chart's figures are in `%USERPROFILE%\.bubble-bar`.
+The file list, your settings, the chart's figures and the copies for the local calendars are in `%USERPROFILE%\.bubble-bar`.
 
 ## Not there yet
 
